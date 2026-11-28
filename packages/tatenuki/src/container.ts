@@ -1,6 +1,17 @@
-import { createGetPlan, createResolveAllPlan, resolveWithPlan, runGetPlan } from "./get.ts";
-import { resolve } from "./resolve.ts";
-import type { DependenciesOf, PartialFactories, PartialValues } from "./type.ts";
+import {
+  createGetPlan,
+  createResolveAllPlan,
+  resolveWithPlan,
+  runGetPlan,
+  runGetPlanSync,
+} from "./get.ts";
+import { resolve, resolveSync } from "./resolve.ts";
+import type {
+  DependenciesOf,
+  PartialFactories,
+  PartialSyncFactories,
+  PartialValues,
+} from "./type.ts";
 
 type DisposableValue = {
   [Symbol.asyncDispose]?: () => PromiseLike<void>;
@@ -14,22 +25,34 @@ type GetPlanEntry = {
 
 type GetPlanCache = Map<PropertyKey, GetPlanEntry[]>;
 
+const DISPOSED_SYNC = Symbol("disposedSync");
+
+type DisposeFailure = {
+  readonly error: unknown;
+};
+
 type ContainerLifecycle = {
-  disposePromise: Promise<void> | undefined;
+  state: undefined | typeof DISPOSED_SYNC | DisposeFailure | Promise<void>;
 };
 
 export interface ResolvedContainer<T extends Record<PropertyKey, unknown>> {
   get<K extends keyof T>(key: K): T[K];
   dispose(): Promise<void>;
+  disposeSync(): void;
   [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
 }
 
 export interface FullyDefinedContainer<T extends Record<PropertyKey, unknown>> {
   readonly resolved: Partial<T>;
   get<K extends keyof T>(key: K): Promise<T[K]>;
+  getSync<K extends keyof T>(key: K): T[K];
   resolveAll(): Promise<ResolvedContainer<T>>;
+  resolveAllSync(): ResolvedContainer<T>;
   dispose(): Promise<void>;
+  disposeSync(): void;
   [Symbol.asyncDispose](): Promise<void>;
+  [Symbol.dispose](): void;
 }
 
 const KNOWN_VALUE_ARRAY_LIMIT = 8;
@@ -70,15 +93,22 @@ class ResolvedContainerImpl<
   private readonly values: T;
   private readonly lifecycle: ContainerLifecycle;
   private readonly disposeContainer: () => Promise<void>;
+  private readonly disposeContainerSync: () => void;
 
-  constructor(values: T, lifecycle: ContainerLifecycle, disposeContainer: () => Promise<void>) {
+  constructor(
+    values: T,
+    lifecycle: ContainerLifecycle,
+    disposeContainer: () => Promise<void>,
+    disposeContainerSync: () => void,
+  ) {
     this.values = values;
     this.lifecycle = lifecycle;
     this.disposeContainer = disposeContainer;
+    this.disposeContainerSync = disposeContainerSync;
   }
 
   get<K extends keyof T>(key: K): T[K] {
-    if (this.lifecycle.disposePromise) {
+    if (this.lifecycle.state) {
       throw new Error("Container is disposed");
     }
     return this.values[key];
@@ -88,8 +118,16 @@ class ResolvedContainerImpl<
     return this.disposeContainer();
   }
 
+  disposeSync(): void {
+    this.disposeContainerSync();
+  }
+
   [Symbol.asyncDispose](): Promise<void> {
     return this.dispose();
+  }
+
+  [Symbol.dispose](): void {
+    this.disposeSync();
   }
 }
 
@@ -112,7 +150,9 @@ class FullyDefinedContainerImpl<
   private readonly initialResolvedKeys: readonly PropertyKey[];
   private initialResolvedForPlan: Partial<T> | undefined;
   private hasFactoryResult = false;
-  private readonly lifecycle: ContainerLifecycle = { disposePromise: undefined };
+  private disposingAsync = false;
+  private asyncDisposeFailure: DisposeFailure | undefined;
+  private readonly lifecycle: ContainerLifecycle = { state: undefined };
   readonly resolved: Partial<T>;
 
   constructor(
@@ -130,7 +170,7 @@ class FullyDefinedContainerImpl<
   }
 
   async get<K extends keyof T>(key: K): Promise<T[K]> {
-    if (this.lifecycle.disposePromise) {
+    if (this.lifecycle.state) {
       throw new Error("Container is disposed");
     }
 
@@ -165,8 +205,27 @@ class FullyDefinedContainerImpl<
     }
   }
 
+  getSync<K extends keyof T>(key: K): T[K] {
+    if (this.lifecycle.state) {
+      throw new Error("Container is disposed");
+    }
+
+    if (Object.hasOwn(this.resolved, key)) {
+      return this.resolved[key] as T[K];
+    }
+
+    runGetPlanSync(
+      this.resolved,
+      this.registeredFactories as unknown as Partial<Record<keyof T, (dependencies: T) => unknown>>,
+      this.getPlan(key),
+      this.pending,
+      (value) => this.onFactoryResult(value),
+    );
+    return this.resolved[key] as T[K];
+  }
+
   async resolveAll(): Promise<ResolvedContainer<T>> {
-    if (this.lifecycle.disposePromise) {
+    if (this.lifecycle.state) {
       throw new Error("Container is disposed");
     }
 
@@ -181,7 +240,7 @@ class FullyDefinedContainerImpl<
         this.pending,
         (value) => this.onFactoryResult(value),
         () => {
-          if (this.lifecycle.disposePromise) {
+          if (this.lifecycle.state) {
             throw new Error("Container is disposed");
           }
         },
@@ -194,16 +253,124 @@ class FullyDefinedContainerImpl<
       }
     }
 
-    return new ResolvedContainerImpl(this.resolved as T, this.lifecycle, () => this.dispose());
+    return new ResolvedContainerImpl(
+      this.resolved as T,
+      this.lifecycle,
+      () => this.dispose(),
+      () => this.disposeSync(),
+    );
+  }
+
+  resolveAllSync(): ResolvedContainer<T> {
+    if (this.lifecycle.state) {
+      throw new Error("Container is disposed");
+    }
+
+    const plan = this.getResolveAllPlan();
+    if (plan.length > 0) {
+      runGetPlanSync(
+        this.resolved,
+        this.registeredFactories as unknown as Partial<
+          Record<keyof T, (dependencies: T) => unknown>
+        >,
+        plan,
+        this.pending,
+        (value) => this.onFactoryResult(value),
+        () => {
+          if (this.lifecycle.state) {
+            throw new Error("Container is disposed");
+          }
+        },
+      );
+    }
+
+    return new ResolvedContainerImpl(
+      this.resolved as T,
+      this.lifecycle,
+      () => this.dispose(),
+      () => this.disposeSync(),
+    );
   }
 
   dispose(): Promise<void> {
-    this.lifecycle.disposePromise ??= this.disposeAll();
-    return this.lifecycle.disposePromise;
+    const state = this.lifecycle.state;
+    if (state instanceof Promise) {
+      return state;
+    }
+    if (state === DISPOSED_SYNC) {
+      const resolved = Promise.resolve();
+      this.lifecycle.state = resolved;
+      return resolved;
+    }
+    if (state !== undefined) {
+      const rejected = Promise.reject(state.error);
+      rejected.catch(() => undefined);
+      this.lifecycle.state = rejected;
+      return rejected;
+    }
+
+    const promise = this.disposeAll();
+    this.lifecycle.state = promise;
+    return promise;
+  }
+
+  disposeSync(): void {
+    const state = this.lifecycle.state;
+    if (state === DISPOSED_SYNC) {
+      return;
+    }
+    if (state instanceof Promise) {
+      if (this.disposingAsync) {
+        throw new Error(
+          "Cannot dispose container synchronously while async disposal is in progress",
+        );
+      }
+      if (this.asyncDisposeFailure) {
+        throw this.asyncDisposeFailure.error;
+      }
+      return;
+    }
+    if (state !== undefined) {
+      throw state.error;
+    }
+
+    if (this.inflight !== undefined) {
+      throw new Error("Cannot dispose container synchronously while async resolution is in flight");
+    }
+
+    const owned = this.owned;
+    if (owned?.some((value) => typeof value[Symbol.asyncDispose] === "function")) {
+      throw new Error("Cannot dispose async resource synchronously");
+    }
+
+    this.lifecycle.state = DISPOSED_SYNC;
+    this.owned = undefined;
+    if (!owned) {
+      return;
+    }
+
+    const errors: unknown[] = [];
+    for (const value of owned.toReversed()) {
+      try {
+        value[Symbol.dispose]?.();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    if (errors.length > 0) {
+      const aggregateError = new AggregateError(errors, "Failed to dispose container resources");
+      this.lifecycle.state = { error: aggregateError };
+      throw aggregateError;
+    }
   }
 
   [Symbol.asyncDispose](): Promise<void> {
     return this.dispose();
+  }
+
+  [Symbol.dispose](): void {
+    this.disposeSync();
   }
 
   private getPlan(key: PropertyKey): readonly PropertyKey[] {
@@ -344,31 +511,40 @@ class FullyDefinedContainerImpl<
   }
 
   private async disposeAll(): Promise<void> {
-    const inflight = this.inflight;
-    if (inflight) {
-      await Promise.allSettled(inflight instanceof Set ? inflight : [inflight]);
-    }
-
-    if (!this.owned) {
-      return;
-    }
-
-    const errors: unknown[] = [];
-    for (const value of this.owned.toReversed()) {
-      try {
-        const asyncDispose = value[Symbol.asyncDispose];
-        if (asyncDispose) {
-          await asyncDispose.call(value);
-        } else {
-          value[Symbol.dispose]?.();
-        }
-      } catch (error) {
-        errors.push(error);
+    this.disposingAsync = true;
+    try {
+      const inflight = this.inflight;
+      if (inflight) {
+        await Promise.allSettled(inflight instanceof Set ? inflight : [inflight]);
       }
-    }
 
-    if (errors.length > 0) {
-      throw new AggregateError(errors, "Failed to dispose container resources");
+      const owned = this.owned;
+      this.owned = undefined;
+      if (!owned) {
+        return;
+      }
+
+      const errors: unknown[] = [];
+      for (const value of owned.toReversed()) {
+        try {
+          const asyncDispose = value[Symbol.asyncDispose];
+          if (asyncDispose) {
+            await asyncDispose.call(value);
+          } else {
+            value[Symbol.dispose]?.();
+          }
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (errors.length > 0) {
+        const aggregateError = new AggregateError(errors, "Failed to dispose container resources");
+        this.asyncDisposeFailure = { error: aggregateError };
+        throw aggregateError;
+      }
+    } finally {
+      this.disposingAsync = false;
     }
   }
 }
@@ -446,6 +622,18 @@ export class Container<
     return resolve<T, D, FactoryKeys, Exclude<keyof D, FactoryKeys>>(
       this.dependencies,
       this.registeredFactories,
+      valuesWithOverrides,
+    );
+  }
+
+  resolveSync(values: PartialValues<T, Exclude<keyof D, FactoryKeys>>): T {
+    const valuesWithOverrides = {
+      ...values,
+      ...this.overrides,
+    } as PartialValues<T, Exclude<keyof D, FactoryKeys>>;
+    return resolveSync<T, D, FactoryKeys, Exclude<keyof D, FactoryKeys>>(
+      this.dependencies,
+      this.registeredFactories as PartialSyncFactories<T, D, FactoryKeys>,
       valuesWithOverrides,
     );
   }

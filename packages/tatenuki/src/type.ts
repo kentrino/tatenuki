@@ -35,6 +35,12 @@ export type DependenciesOf<T extends object, DefinitionKeys extends PropertyKey>
 
 type UnknownObject = Record<PropertyKey, unknown>;
 
+export type SyncFactory<
+  T extends UnknownObject,
+  D extends DependenciesOf<D, keyof T>,
+  K extends keyof D = keyof D,
+> = (dependencies: Pick<T, D[K][number] & keyof T>) => T[K];
+
 export type Factory<
   T extends UnknownObject,
   D extends DependenciesOf<D, keyof T>,
@@ -43,6 +49,14 @@ export type Factory<
 
 export type PartialValues<T extends UnknownObject, K extends keyof T = keyof T> = {
   [P in K]: T[P];
+};
+
+export type PartialSyncFactories<
+  T extends UnknownObject,
+  D extends DependenciesOf<D, keyof T>,
+  K extends keyof D,
+> = {
+  [P in K]: SyncFactory<T, D, P>;
 };
 
 export type PartialFactories<

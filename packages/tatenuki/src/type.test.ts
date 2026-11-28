@@ -5,10 +5,14 @@ import type {
   DependantsOfRecursive,
   DependencyGraph,
   Factory,
+  FullyDefinedContainer,
   PartialFactories,
+  PartialSyncFactories,
   PartialValues,
+  ResolvedContainer,
+  SyncFactory,
   ValueOf,
-} from "./type.ts";
+} from "./index.ts";
 
 type Definition = {
   config: string;
@@ -118,5 +122,25 @@ describe("container value and factory types", () => {
 
   it("selects graph entries that do not require dependencies", () => {
     expectTypeOf<ValueOf<Definition, typeof graph>>().toEqualTypeOf<Pick<Definition, "config">>();
+  });
+
+  it("types synchronous factories and public container interfaces", () => {
+    type RepositorySyncFactory = SyncFactory<Definition, typeof graph, "repository">;
+    type SelectedSyncFactories = PartialSyncFactories<
+      Definition,
+      typeof graph,
+      "repository" | "service"
+    >;
+
+    expectTypeOf<RepositorySyncFactory>().toEqualTypeOf<
+      (dependencies: Pick<Definition, "config" | "logger">) => Definition["repository"]
+    >();
+    expectTypeOf<SelectedSyncFactories["repository"]>().toEqualTypeOf<RepositorySyncFactory>();
+    expectTypeOf<ReturnType<FullyDefinedContainer<Definition>["getSync"]>>().toEqualTypeOf<
+      Definition[keyof Definition]
+    >();
+    expectTypeOf<ReturnType<FullyDefinedContainer<Definition>["resolveAllSync"]>>().toEqualTypeOf<
+      ResolvedContainer<Definition>
+    >();
   });
 });

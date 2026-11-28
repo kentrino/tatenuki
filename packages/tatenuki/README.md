@@ -170,13 +170,31 @@ const container = createContainer({ apiUrl: "https://api.example.com" });
 const todoService = await container.get("todoService");
 ```
 
+When every factory in the requested subgraph is synchronous, call `getSync()` to
+resolve without creating promises:
+
+```ts
+const container = createContainer({ apiUrl: "https://api.example.com" });
+const todoService = container.getSync("todoService");
+```
+
 Concurrent requests in the same container share pending factory work. Separate
 containers keep their resolved values and pending factories isolated, even when
 created from the same values object.
 
 ## Full resolution
 
-Call `resolve()` instead of `build()` to initialize and return the entire graph:
+Call `resolveAll()` or `resolveAllSync()` on a built container to eagerly
+initialize the graph and obtain a `ResolvedContainer<Definition>` with
+synchronous `get()` and shared resource disposal:
+
+```ts
+const resolved = createContainer({ apiUrl: "https://api.example.com" }).resolveAllSync();
+const todoService = resolved.get("todoService");
+```
+
+Call `resolve()` or `resolveSync()` instead of `build()` to initialize and return
+the plain values object directly:
 
 ```ts
 const resolved = await defineContainer<Definition>()
@@ -190,8 +208,30 @@ const resolved = await defineContainer<Definition>()
 resolved.todoService;
 ```
 
-Factories may be synchronous or asynchronous. Resolution rejects when a factory
-is missing or when a circular dependency is encountered.
+Factories may be synchronous or asynchronous. Resolution fails when a factory is
+missing or when a circular dependency is encountered. Synchronous entrypoints
+(`getSync()`, `resolveAllSync()`, `resolveSync()`, and `disposeSync()`) throw
+synchronously if they encounter an asynchronous factory, pending asynchronous
+work, or an `AsyncDisposable` resource.
+
+## Resource disposal
+
+Built and resolved containers dispose factory-created `Disposable` and
+`AsyncDisposable` values in reverse creation order while leaving values passed to
+`build()` or `override()` untouched:
+
+```ts
+await using container = createContainer({ apiUrl: "https://api.example.com" });
+const todoService = await container.get("todoService");
+```
+
+When every owned resource is synchronous (`Symbol.dispose`), `disposeSync()` and
+`using` run without promises:
+
+```ts
+using container = createContainer({ apiUrl: "https://api.example.com" });
+const todoService = container.getSync("todoService");
+```
 
 ## Behavior that may not be obvious
 
@@ -200,7 +240,9 @@ is missing or when a circular dependency is encountered.
 - `ValueOf` treats every key with an empty dependency list as an external value.
   Use it only when the project follows that convention. `build()` itself
   requires exactly the keys that do not have registered factories.
-- `get()` always returns a promise, including for synchronous factories.
+- `get()` always returns a promise, including for synchronous factories. Use
+  `getSync()`, `resolveAllSync()`, or `resolveSync()` for an all-synchronous
+  path.
 - Factory results behave as singletons within one built container. A new call to
   `build()` creates an isolated cache.
 - Concurrent `get()` calls in the same container share pending factory work.
