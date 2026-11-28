@@ -15,7 +15,13 @@ import { alias, defineContainer, inject, type DependencyGraph, type ValueOf } fr
 ## Define a container
 
 ```ts
-import { defineContainer, inject, type DependencyGraph, type ValueOf } from "tatenuki";
+import {
+  defineContainer,
+  inject,
+  type DependencyGraph,
+  type FullyDefinedContainer,
+  type ValueOf,
+} from "tatenuki";
 
 class ApiClient {
   readonly dependencies: { apiUrl: string };
@@ -52,7 +58,9 @@ const builder = defineContainer<Definition>()
     todoService: inject(TodoService),
   });
 
-export function createContainer(values: ValueOf<Definition, typeof dependencies>) {
+export function createContainer(
+  values: ValueOf<Definition, typeof dependencies>,
+): FullyDefinedContainer<Definition> {
   return builder.build(values);
 }
 ```
@@ -153,9 +161,9 @@ from the original.
 
 ## Lazy resolution
 
-Calling `build()` creates a fully defined container. `get()` resolves only the
-requested dependency and its transitive dependencies. Resolved values are
-cached within that container.
+Calling `build()` creates a `FullyDefinedContainer<Definition>`. `get()` resolves
+only the requested dependency and its transitive dependencies. Resolved values
+are cached within that container.
 
 ```ts
 const container = createContainer({ apiUrl: "https://api.example.com" });
