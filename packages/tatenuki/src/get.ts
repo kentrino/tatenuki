@@ -205,6 +205,73 @@ export async function resolveWithPlan<T extends UnknownObject>(
   }
 }
 
+export function runGetPlanSync<T extends UnknownObject>(
+  resolved: Partial<T>,
+  factories: Partial<Record<keyof T, UnknownFactory<T>>>,
+  plan: readonly PropertyKey[],
+  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
+  onFactoryResult?: (value: unknown) => void,
+  beforeEach?: () => void,
+): void {
+  for (let index = 0; index < plan.length; index += 1) {
+    const dependencyKey = plan[index];
+    beforeEach?.();
+    if (Object.hasOwn(resolved, dependencyKey)) {
+      continue;
+    }
+
+    if (pending !== undefined && pending.size > 0 && pending.has(dependencyKey)) {
+      throw new Error(
+        `Async dependency ${String(dependencyKey)} is pending and cannot be resolved synchronously`,
+      );
+    }
+
+    const factory = factories[dependencyKey as keyof T];
+    if (!factory) {
+      throw new Error(`No factory for ${String(dependencyKey)}`);
+    }
+
+    const factoryResult = factory(resolved as T);
+    if (isThenable(factoryResult)) {
+      Promise.resolve(factoryResult).catch(() => undefined);
+      throw new Error(
+        `Async factory for ${String(dependencyKey)} cannot be resolved synchronously`,
+      );
+    }
+
+    onFactoryResult?.(factoryResult);
+    resolved[dependencyKey as keyof T] = factoryResult as T[keyof T];
+  }
+}
+
+export function getSync<T extends UnknownObject, K extends keyof T>(
+  graph: Record<PropertyKey, readonly PropertyKey[]>,
+  resolved: Partial<T>,
+  factories: Partial<Record<keyof T, UnknownFactory<T>>>,
+  key: K,
+  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
+  onFactoryResult?: (value: unknown) => void,
+): T[K] {
+  if (Object.hasOwn(resolved, key)) {
+    return resolved[key] as T[K];
+  }
+
+  const plan = createGetPlan(graph, resolved, key);
+  return getSyncWithPlan(resolved, factories, key, plan, pending, onFactoryResult);
+}
+
+export function getSyncWithPlan<T extends UnknownObject, K extends keyof T>(
+  resolved: Partial<T>,
+  factories: Partial<Record<keyof T, UnknownFactory<T>>>,
+  key: K,
+  plan: readonly PropertyKey[],
+  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
+  onFactoryResult?: (value: unknown) => void,
+): T[K] {
+  runGetPlanSync(resolved, factories, plan, pending, onFactoryResult);
+  return resolved[key] as T[K];
+}
+
 export async function get<T extends UnknownObject, K extends keyof T>(
   graph: Record<PropertyKey, readonly PropertyKey[]>,
   resolved: Partial<T>,

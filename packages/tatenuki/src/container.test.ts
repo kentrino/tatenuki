@@ -5,12 +5,15 @@ import {
   Container,
   defineContainer,
   get,
+  getSync,
   inject,
   resolve,
+  resolveSync,
   type DependencyGraph,
   type FullyDefinedContainer,
+  type ResolvedContainer,
 } from "./index.ts";
-import { getWithPlan } from "./get.ts";
+import { getSyncWithPlan, getWithPlan } from "./get.ts";
 
 class ApiClient {
   readonly baseUrl: string;
@@ -1059,7 +1062,7 @@ describe("Container", () => {
     expect(disposeResource).toHaveBeenCalledOnce();
   });
 
-  it("exposes FullyDefinedContainer as the public return type of build and value", async () => {
+  it("exposes FullyDefinedContainer as the public return type of build and value", () => {
     const builder = defineContainer<Definition>()
       .graph(dependencies)
       .factories({
@@ -1076,7 +1079,238 @@ describe("Container", () => {
     expectTypeOf(builder.value({ baseUrl: "https://example.com" })).toEqualTypeOf<
       FullyDefinedContainer<Definition>
     >();
-    expect((await container.get("service")).apiClient.baseUrl).toBe("https://example.com");
+    expect(container.getSync("service").apiClient.baseUrl).toBe("https://example.com");
+  });
+
+  it("supports an end-to-end synchronous lazy path with getSync and using", () => {
+    type SyncValues = {
+      baseUrl: string;
+      apiClient: ApiClient & Disposable;
+      primaryClient: ApiClient & Disposable;
+      service: Service & Disposable;
+      formatUrl: (path: string) => string;
+    };
+    const syncGraph = {
+      baseUrl: [],
+      apiClient: ["baseUrl"],
+      primaryClient: ["apiClient"],
+      service: ["primaryClient"],
+      formatUrl: ["primaryClient"],
+    } as const satisfies DependencyGraph<SyncValues>;
+    const disposed: string[] = [];
+    const createApiClient = vi.fn(({ baseUrl }: { baseUrl: string }) => {
+      const client = new ApiClient({ baseUrl });
+      return Object.assign(client, {
+        [Symbol.dispose]() {
+          disposed.push("apiClient");
+        },
+      });
+    });
+
+    const builder = defineContainer<SyncValues>()
+      .graph(syncGraph)
+      .factories({
+        apiClient: createApiClient,
+        primaryClient: alias("apiClient"),
+        service: ({ primaryClient }) =>
+          Object.assign(new Service({ apiClient: primaryClient }), {
+            [Symbol.dispose]() {
+              disposed.push("service");
+            },
+          }),
+        formatUrl: inject(
+          ({ primaryClient }: { primaryClient: ApiClient & Disposable }, path: string) =>
+            `${primaryClient.baseUrl}${path}`,
+        ),
+      });
+
+    function runSyncSession(): string {
+      using container = builder.build({ baseUrl: "https://sync.example.com" });
+      const firstService = container.getSync("service");
+      const secondService = container.getSync("service");
+      const formatUrl = container.getSync("formatUrl");
+
+      expectTypeOf(firstService).toEqualTypeOf<Service & Disposable>();
+      expect(firstService).toBe(secondService);
+      expect(createApiClient).toHaveBeenCalledOnce();
+      return formatUrl("/health");
+    }
+
+    expect(runSyncSession()).toBe("https://sync.example.com/health");
+    expect(disposed).toEqual(["service", "apiClient"]);
+  });
+
+  it("supports synchronous eager resolution via resolveAllSync and Container.resolveSync", () => {
+    const disposed: string[] = [];
+    type SyncValues = {
+      baseUrl: string;
+      apiClient: ApiClient & Disposable;
+      service: Service & Disposable;
+    };
+    const builder = defineContainer<SyncValues>()
+      .graph(dependencies)
+      .factories({
+        apiClient: ({ baseUrl }) =>
+          Object.assign(new ApiClient({ baseUrl }), {
+            [Symbol.dispose]() {
+              disposed.push("apiClient");
+            },
+          }),
+        service: ({ apiClient }) =>
+          Object.assign(new Service({ apiClient }), {
+            [Symbol.dispose]() {
+              disposed.push("service");
+            },
+          }),
+      });
+
+    const eager = builder
+      .override({ baseUrl: "https://override.example.com" })
+      .resolveSync({ baseUrl: "https://build.example.com" });
+    expectTypeOf(eager).toEqualTypeOf<SyncValues>();
+    expect(eager.service.apiClient.baseUrl).toBe("https://override.example.com");
+
+    const container = builder.build({ baseUrl: "https://managed.example.com" });
+    container.getSync("apiClient");
+    const resolved = container.resolveAllSync();
+    expectTypeOf(resolved).toEqualTypeOf<ResolvedContainer<SyncValues>>();
+    expect(resolved.get("service").apiClient.baseUrl).toBe("https://managed.example.com");
+
+    resolved.disposeSync();
+    resolved.disposeSync();
+    expect(disposed).toEqual(["service", "apiClient"]);
+    expect(() => resolved.get("service")).toThrow("Container is disposed");
+    expect(() => container.getSync("service")).toThrow("Container is disposed");
+    expect(() => container.resolveAllSync()).toThrow("Container is disposed");
+  });
+
+  it("rejects async factories and pending async dependencies in getSync and resolveAllSync", async () => {
+    type MixedValues = {
+      syncDep: Disposable;
+      asyncLeaf: string;
+      syncLeaf: string;
+    };
+    const mixedGraph = {
+      syncDep: [],
+      asyncLeaf: ["syncDep"],
+      syncLeaf: ["syncDep"],
+    } as const satisfies DependencyGraph<MixedValues>;
+    const disposeSyncDep = vi.fn();
+    let releaseAsync: () => void = () => undefined;
+    const gate = new Promise<void>((resolveGate) => {
+      releaseAsync = resolveGate;
+    });
+
+    const container = defineContainer<MixedValues>()
+      .graph(mixedGraph)
+      .factories({
+        syncDep: () => ({ [Symbol.dispose]: disposeSyncDep }),
+        asyncLeaf: async () => {
+          await gate;
+          throw new Error("boom");
+        },
+        syncLeaf: () => "sync-ok",
+      })
+      .build({});
+
+    expect(() => container.getSync("asyncLeaf")).toThrow(
+      "Async factory for asyncLeaf cannot be resolved synchronously",
+    );
+    expect(container.getSync("syncLeaf")).toBe("sync-ok");
+
+    releaseAsync();
+    await Promise.resolve();
+
+    let releasePending: () => void = () => undefined;
+    const pendingGate = new Promise<void>((resolveGate) => {
+      releasePending = resolveGate;
+    });
+    const pendingContainer = defineContainer<{ shared: string; dependent: string }>()
+      .graph({ shared: [], dependent: ["shared"] })
+      .factories({
+        shared: async () => {
+          await pendingGate;
+          return "shared";
+        },
+        dependent: ({ shared }) => `${shared}-dependent`,
+      })
+      .build({});
+
+    const inflight = pendingContainer.get("shared");
+    expect(() => pendingContainer.getSync("dependent")).toThrow(
+      "Async dependency shared is pending and cannot be resolved synchronously",
+    );
+    expect(() => pendingContainer.resolveAllSync()).toThrow(
+      "Async dependency shared is pending and cannot be resolved synchronously",
+    );
+    expect(() => pendingContainer.disposeSync()).toThrow(
+      "Cannot dispose container synchronously while async resolution is in flight",
+    );
+
+    releasePending();
+    await expect(inflight).resolves.toBe("shared");
+    expect(pendingContainer.getSync("dependent")).toBe("shared-dependent");
+
+    container.disposeSync();
+    expect(disposeSyncDep).toHaveBeenCalledOnce();
+    await expect(container.dispose()).resolves.toBeUndefined();
+  });
+
+  it("guards disposeSync against async resources, in-progress async disposal, and aggregates sync errors", async () => {
+    const disposeSyncResource = vi.fn();
+    const disposeAsyncResource = vi.fn(async () => undefined);
+    const asyncContainer = defineContainer<{ sync: Disposable; asyncRes: AsyncDisposable }>()
+      .graph({ sync: [], asyncRes: ["sync"] })
+      .factories({
+        sync: () => ({ [Symbol.dispose]: disposeSyncResource }),
+        asyncRes: () => ({ [Symbol.asyncDispose]: disposeAsyncResource }),
+      })
+      .build({});
+
+    asyncContainer.getSync("asyncRes");
+    expect(() => asyncContainer.disposeSync()).toThrow(
+      "Cannot dispose async resource synchronously",
+    );
+    expect(disposeSyncResource).not.toHaveBeenCalled();
+
+    const disposal = asyncContainer.dispose();
+    expect(() => asyncContainer.disposeSync()).toThrow(
+      "Cannot dispose container synchronously while async disposal is in progress",
+    );
+    await disposal;
+    expect(disposeAsyncResource).toHaveBeenCalledOnce();
+    expect(disposeSyncResource).toHaveBeenCalledOnce();
+    expect(() => asyncContainer.disposeSync()).not.toThrow();
+
+    const firstError = new Error("first sync cleanup failed");
+    const secondError = new Error("second sync cleanup failed");
+    const failingContainer = defineContainer<{ first: Disposable; second: Disposable }>()
+      .graph({ first: [], second: ["first"] })
+      .factories({
+        first: () => ({
+          [Symbol.dispose]() {
+            throw firstError;
+          },
+        }),
+        second: () => ({
+          [Symbol.dispose]() {
+            throw secondError;
+          },
+        }),
+      })
+      .build({});
+    failingContainer.getSync("second");
+
+    let caught: unknown;
+    try {
+      failingContainer.disposeSync();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect((caught as AggregateError).errors).toEqual([secondError, firstError]);
+    expect(() => failingContainer.disposeSync()).toThrow(caught as Error);
+    await expect(failingContainer.dispose()).rejects.toBe(caught);
   });
 });
 
@@ -1478,5 +1712,85 @@ describe("resolution", () => {
         "constructor",
       ),
     ).rejects.toThrow("No factory for constructor");
+    expect(() =>
+      getSync<{ constructor: string }, "constructor">(
+        {} as Record<PropertyKey, readonly PropertyKey[]>,
+        {},
+        {},
+        "constructor",
+      ),
+    ).toThrow("No factory for constructor");
+  });
+
+  it("resolves synchronous graphs via lower-level getSync, getSyncWithPlan, and resolveSync", () => {
+    type Values = {
+      first: string;
+      second: string;
+      third: string;
+      independent: string;
+    };
+    const graph = {
+      first: ["second"],
+      second: ["third"],
+      third: [],
+      independent: [],
+    } as const;
+    const executionOrder: string[] = [];
+
+    const eager = resolveSync<Values, typeof graph, keyof Values>(
+      graph,
+      {
+        first: ({ second }) => {
+          executionOrder.push("first");
+          return `${second}-first`;
+        },
+        second: ({ third }) => {
+          executionOrder.push("second");
+          return `${third}-second`;
+        },
+        third: () => {
+          executionOrder.push("third");
+          return "third";
+        },
+        independent: () => {
+          executionOrder.push("independent");
+          return "independent";
+        },
+      },
+      {},
+    );
+
+    expect(executionOrder).toEqual(["third", "independent", "second", "first"]);
+    expect(eager.first).toBe("third-second-first");
+
+    const resolved: Partial<Values> = {};
+    expect(
+      getSync<Values, "first">(
+        graph,
+        resolved,
+        {
+          first: ({ second }) => `${second}-first`,
+          second: ({ third }) => `${third}-second`,
+          third: () => "third",
+        },
+        "first",
+      ),
+    ).toBe("third-second-first");
+    expect(getSyncWithPlan<Values, "first">(resolved, {}, "first", ["first"])).toBe(
+      "third-second-first",
+    );
+
+    const resolveSyncUnchecked = resolveSync as unknown as (
+      dependencies: Record<string, readonly string[]>,
+      factories: Record<string, () => unknown>,
+      values: Record<string, unknown>,
+    ) => Record<string, unknown>;
+    expect(() =>
+      resolveSyncUnchecked(
+        { asyncValue: [] },
+        { asyncValue: () => Promise.reject(new Error("ignored")) },
+        {},
+      ),
+    ).toThrow("Async factory for `asyncValue` cannot be resolved synchronously");
   });
 });
