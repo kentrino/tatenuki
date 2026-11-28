@@ -1,9 +1,16 @@
 import { runInNewContext } from "node:vm";
 import { describe, expect, expectTypeOf, it, vi } from "vite-plus/test";
-import { alias, Container, defineContainer, inject } from "./container.ts";
-import { get, getWithPlan } from "./get.ts";
-import { resolve } from "./resolve.ts";
-import type { DependencyGraph } from "./type.ts";
+import {
+  alias,
+  Container,
+  defineContainer,
+  get,
+  inject,
+  resolve,
+  type DependencyGraph,
+  type FullyDefinedContainer,
+} from "./index.ts";
+import { getWithPlan } from "./get.ts";
 
 class ApiClient {
   readonly baseUrl: string;
@@ -1050,6 +1057,26 @@ describe("Container", () => {
     await useContainer();
 
     expect(disposeResource).toHaveBeenCalledOnce();
+  });
+
+  it("exposes FullyDefinedContainer as the public return type of build and value", async () => {
+    const builder = defineContainer<Definition>()
+      .graph(dependencies)
+      .factories({
+        apiClient: inject(ApiClient),
+        service: inject(Service),
+      });
+
+    function createContainer(baseUrl: string): FullyDefinedContainer<Definition> {
+      return builder.build({ baseUrl });
+    }
+
+    const container = createContainer("https://example.com");
+    expectTypeOf(container).toEqualTypeOf<FullyDefinedContainer<Definition>>();
+    expectTypeOf(builder.value({ baseUrl: "https://example.com" })).toEqualTypeOf<
+      FullyDefinedContainer<Definition>
+    >();
+    expect((await container.get("service")).apiClient.baseUrl).toBe("https://example.com");
   });
 });
 

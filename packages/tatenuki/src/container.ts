@@ -24,6 +24,14 @@ export interface ResolvedContainer<T extends Record<PropertyKey, unknown>> {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
+export interface FullyDefinedContainer<T extends Record<PropertyKey, unknown>> {
+  readonly resolved: Partial<T>;
+  get<K extends keyof T>(key: K): Promise<T[K]>;
+  resolveAll(): Promise<ResolvedContainer<T>>;
+  dispose(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
 const KNOWN_VALUE_ARRAY_LIMIT = 8;
 const RESOLVE_ALL_PLAN_KEY = Symbol("resolveAll");
 const dependencySnapshots = new WeakSet<object>();
@@ -85,12 +93,12 @@ class ResolvedContainerImpl<
   }
 }
 
-class FullyDefinedContainer<
+class FullyDefinedContainerImpl<
   T extends Record<PropertyKey, unknown>,
   D extends DependenciesOf<D, keyof T>,
   FactoryKeys extends keyof D = never,
   ValueKeys extends keyof D = never,
-> {
+> implements FullyDefinedContainer<T> {
   private readonly dependencies: D;
   private readonly registeredFactories: PartialFactories<T, D, FactoryKeys>;
   private readonly pending = new Map<PropertyKey, Promise<unknown>>();
@@ -416,10 +424,8 @@ export class Container<
     });
   }
 
-  value(
-    values: PartialValues<T, Exclude<keyof D, FactoryKeys>>,
-  ): FullyDefinedContainer<T, D, FactoryKeys, Exclude<keyof D, FactoryKeys>> {
-    return new FullyDefinedContainer(
+  value(values: PartialValues<T, Exclude<keyof D, FactoryKeys>>): FullyDefinedContainer<T> {
+    return new FullyDefinedContainerImpl(
       this.dependencies,
       this.registeredFactories,
       values,
@@ -428,9 +434,7 @@ export class Container<
     );
   }
 
-  build(
-    values: PartialValues<T, Exclude<keyof D, FactoryKeys>>,
-  ): FullyDefinedContainer<T, D, FactoryKeys, Exclude<keyof D, FactoryKeys>> {
+  build(values: PartialValues<T, Exclude<keyof D, FactoryKeys>>): FullyDefinedContainer<T> {
     return this.value(values);
   }
 
