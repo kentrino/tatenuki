@@ -21,12 +21,20 @@ type DisposableValue = {
   [Symbol.dispose]?: () => void;
 };
 
+type FactoryMap<T extends Record<PropertyKey, unknown>> = Partial<
+  Record<keyof T, (dependencies: T) => unknown>
+>;
+
 type GetPlanEntry = {
   readonly resolvedKeys: readonly PropertyKey[];
   readonly plan: readonly PropertyKey[];
 };
 
 type GetPlanCache = Map<PropertyKey, GetPlanEntry[]>;
+
+type KnownValues = unknown[] | Set<unknown>;
+
+type InflightWork = Promise<unknown> | Set<Promise<unknown>> | undefined;
 
 type DisposeFailure = {
   readonly error: unknown;
@@ -125,6 +133,69 @@ function isDisposable(value: unknown): value is DisposableValue {
   );
 }
 
+function getCachedPlan(
+  planCache: GetPlanCache,
+  key: PropertyKey,
+  initialResolvedKeys: readonly PropertyKey[],
+  createPlan: () => readonly PropertyKey[],
+): readonly PropertyKey[] {
+  const entries = planCache.get(key);
+  const cached = entries?.find(({ resolvedKeys }) =>
+    hasSameKeys(resolvedKeys, initialResolvedKeys),
+  );
+  if (cached) {
+    return cached.plan;
+  }
+
+  const plan = createPlan();
+  const entry = { resolvedKeys: initialResolvedKeys, plan };
+  if (entries) {
+    entries.push(entry);
+  } else {
+    planCache.set(key, [entry]);
+  }
+  return plan;
+}
+
+function createInitialResolvedSnapshot<T extends Record<PropertyKey, unknown>>(
+  resolved: Partial<T>,
+  initialResolvedKeys: readonly PropertyKey[],
+): Partial<T> {
+  const snapshot = Object.create(null) as Partial<T>;
+  for (const key of initialResolvedKeys) {
+    snapshot[key as keyof T] = resolved[key as keyof T];
+  }
+  return snapshot;
+}
+
+function createDisposeError(errors: readonly unknown[]): AggregateError {
+  return new AggregateError(errors, "Failed to dispose container resources");
+}
+
+function addInflightWork(current: InflightWork, promise: Promise<unknown>): InflightWork {
+  if (!current) {
+    return promise;
+  }
+  if (current instanceof Set) {
+    current.add(promise);
+    return current;
+  }
+  return new Set([current, promise]);
+}
+
+function removeInflightWork(current: InflightWork, promise: Promise<unknown>): InflightWork {
+  if (current === promise) {
+    return undefined;
+  }
+  if (current instanceof Set) {
+    current.delete(promise);
+    if (current.size === 0) {
+      return undefined;
+    }
+  }
+  return current;
+}
+
 class ResolvedContainerImpl<T extends Record<PropertyKey, unknown>> {
   private readonly values: T;
   private readonly lifecycle: ContainerLifecycle;
@@ -170,54 +241,56 @@ class ResolvedContainerImpl<T extends Record<PropertyKey, unknown>> {
 class FullyDefinedContainerImpl<
   T extends Record<PropertyKey, unknown>,
   D extends DependenciesOf<D, keyof T>,
-  FactoryKeys extends keyof D = never,
-  ValueKeys extends keyof D = never,
   Sync extends keyof T = never,
 > {
   private readonly dependencies: D;
-  private readonly registeredFactories: PartialFactories<T, D, FactoryKeys>;
+  private readonly factories: FactoryMap<T>;
+  private readonly planCache: GetPlanCache;
+  private readonly initialResolvedKeys: readonly PropertyKey[];
+  // Plans are cached per builder by initial resolved keys; once any factory mutates
+  // `this.resolved`, lazily snapshot those initial keys so later misses build reusable plans.
+  private initialResolvedForPlan: Partial<T> | undefined;
+  private hasFactoryResult = false;
+
+  // Async in-flight state (allocated lazily; single-slot fast paths avoid Map/Set for 1 active op).
   private pending: Map<PropertyKey, Promise<unknown>> | undefined;
   private pendingRootKey: PropertyKey | undefined;
   private pendingRootWork: Promise<void> | undefined;
   private pendingRoots: Map<PropertyKey, Promise<void>> | undefined;
-  private known: unknown[] | Set<unknown> | undefined;
+  private inflight: InflightWork;
+
+  // Ownership and lifecycle state.
+  private known: KnownValues | undefined;
   private owned: DisposableValue[] | undefined;
-  private inflight: Promise<unknown> | Set<Promise<unknown>> | undefined;
   private handleFactoryResult: ((value: unknown) => void) | undefined;
   private handleAsyncFactory: ((key: PropertyKey, result: Promise<unknown>) => void) | undefined;
   private disposePromise: Promise<void> | undefined;
-  private readonly planCache: GetPlanCache;
-  private readonly initialResolvedKeys: readonly PropertyKey[];
-  private initialResolvedForPlan: Partial<T> | undefined;
-  private hasFactoryResult = false;
   private readonly lifecycle: ContainerLifecycle = { state: undefined };
+
   readonly resolved: Partial<T>;
 
   constructor(
     dependencies: D,
-    factories: PartialFactories<T, D, FactoryKeys>,
-    values: PartialValues<T, ValueKeys>,
+    factories: FactoryMap<T>,
+    values: Partial<T>,
     overrides: Partial<T>,
     planCache: GetPlanCache,
   ) {
     this.dependencies = dependencies;
-    this.registeredFactories = factories;
+    this.factories = factories;
     this.resolved = { ...values, ...overrides } as Partial<T>;
     this.planCache = planCache;
     this.initialResolvedKeys = Reflect.ownKeys(this.resolved);
   }
 
   async get<K extends keyof T>(key: K): Promise<T[K]> {
-    if (this.lifecycle.state) {
-      throw new Error("Container is disposed");
-    }
+    this.assertNotDisposed();
 
     if (Object.hasOwn(this.resolved, key)) {
       return this.resolved[key] as T[K];
     }
 
-    const pendingRoot =
-      this.pendingRootKey === key ? this.pendingRootWork : this.pendingRoots?.get(key);
+    const pendingRoot = this.getPendingRoot(key);
     if (pendingRoot) {
       await pendingRoot;
       return this.resolved[key] as T[K];
@@ -225,10 +298,10 @@ class FullyDefinedContainerImpl<
 
     const pendingWork = runGetPlan(
       this.resolved,
-      this.registeredFactories as unknown as Partial<Record<keyof T, (dependencies: T) => unknown>>,
+      this.factories,
       this.getPlan(key),
       (this.pending ??= new Map()),
-      (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
+      this.getFactoryResultHandler(),
     );
     if (!pendingWork) {
       return this.resolved[key] as T[K];
@@ -244,9 +317,7 @@ class FullyDefinedContainerImpl<
   }
 
   getSync<K extends Sync>(key: K): T[K] {
-    if (this.lifecycle.state) {
-      throw new Error("Container is disposed");
-    }
+    this.assertNotDisposed();
 
     if (Object.hasOwn(this.resolved, key)) {
       return this.resolved[key] as T[K];
@@ -254,35 +325,27 @@ class FullyDefinedContainerImpl<
 
     runGetPlanSync(
       this.resolved,
-      this.registeredFactories as unknown as Partial<Record<keyof T, (dependencies: T) => unknown>>,
+      this.factories,
       this.getPlan(key),
-      (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
-      (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result)),
+      this.getFactoryResultHandler(),
+      this.getAsyncFactoryHandler(),
       this.pending,
     );
     return this.resolved[key] as T[K];
   }
 
   async resolveAll(): Promise<ResolvedContainer<T>> {
-    if (this.lifecycle.state) {
-      throw new Error("Container is disposed");
-    }
+    this.assertNotDisposed();
 
     const plan = this.getResolveAllPlan();
     if (plan.length > 0) {
       const promise = resolveWithPlan(
         this.resolved,
-        this.registeredFactories as unknown as Partial<
-          Record<keyof T, (dependencies: T) => unknown>
-        >,
+        this.factories,
         plan,
         (this.pending ??= new Map()),
-        (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
-        () => {
-          if (this.lifecycle.state) {
-            throw new Error("Container is disposed");
-          }
-        },
+        this.getFactoryResultHandler(),
+        () => this.assertNotDisposed(),
       );
       this.trackInflight(promise);
       try {
@@ -292,39 +355,25 @@ class FullyDefinedContainerImpl<
       }
     }
 
-    return new ResolvedContainerImpl(
-      this.resolved as T,
-      this.lifecycle,
-      () => this.dispose(),
-      () => this.disposeSync(),
-    ) as ResolvedContainer<T>;
+    return this.createResolvedContainer();
   }
 
   resolveAllSync(): ResolvedContainer<T> {
-    if (this.lifecycle.state) {
-      throw new Error("Container is disposed");
-    }
+    this.assertNotDisposed();
 
     const plan = this.getResolveAllPlan();
     if (plan.length > 0) {
       runGetPlanSync(
         this.resolved,
-        this.registeredFactories as unknown as Partial<
-          Record<keyof T, (dependencies: T) => unknown>
-        >,
+        this.factories,
         plan,
-        (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
-        (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result)),
+        this.getFactoryResultHandler(),
+        this.getAsyncFactoryHandler(),
         this.pending,
       );
     }
 
-    return new ResolvedContainerImpl(
-      this.resolved as T,
-      this.lifecycle,
-      () => this.dispose(),
-      () => this.disposeSync(),
-    ) as ResolvedContainer<T>;
+    return this.createResolvedContainer();
   }
 
   dispose(): Promise<void> {
@@ -384,7 +433,7 @@ class FullyDefinedContainerImpl<
     }
 
     if (errors.length > 0) {
-      const aggregateError = new AggregateError(errors, "Failed to dispose container resources");
+      const aggregateError = createDisposeError(errors);
       this.lifecycle.state = { error: aggregateError };
       throw aggregateError;
     }
@@ -398,55 +447,49 @@ class FullyDefinedContainerImpl<
     this.disposeSync();
   }
 
+  private assertNotDisposed(): void {
+    if (this.lifecycle.state) {
+      throw new Error("Container is disposed");
+    }
+  }
+
+  private createResolvedContainer(): ResolvedContainer<T> {
+    return new ResolvedContainerImpl(
+      this.resolved as T,
+      this.lifecycle,
+      () => this.dispose(),
+      () => this.disposeSync(),
+    ) as ResolvedContainer<T>;
+  }
+
+  private getFactoryResultHandler(): (value: unknown) => void {
+    return (this.handleFactoryResult ??= (value) => this.onFactoryResult(value));
+  }
+
+  private getAsyncFactoryHandler(): (key: PropertyKey, result: Promise<unknown>) => void {
+    return (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result));
+  }
+
   private getPlan(key: PropertyKey): readonly PropertyKey[] {
-    return this.planFromCache(key, () =>
+    return getCachedPlan(this.planCache, key, this.initialResolvedKeys, () =>
       createGetPlan(this.dependencies, this.resolvedForPlan(), key),
     );
   }
 
   private getResolveAllPlan(): readonly PropertyKey[] {
-    return this.planFromCache(RESOLVE_ALL_PLAN_KEY, () =>
+    return getCachedPlan(this.planCache, RESOLVE_ALL_PLAN_KEY, this.initialResolvedKeys, () =>
       createResolveAllPlan(this.dependencies, this.resolvedForPlan()),
     );
-  }
-
-  private planFromCache(
-    key: PropertyKey,
-    createPlan: () => readonly PropertyKey[],
-  ): readonly PropertyKey[] {
-    const entries = this.planCache.get(key);
-    const cached = entries?.find(({ resolvedKeys }) =>
-      hasSameKeys(resolvedKeys, this.initialResolvedKeys),
-    );
-    if (cached) {
-      return cached.plan;
-    }
-
-    const plan = createPlan();
-    const entry = { resolvedKeys: this.initialResolvedKeys, plan };
-    if (entries) {
-      entries.push(entry);
-    } else {
-      this.planCache.set(key, [entry]);
-    }
-    return plan;
   }
 
   private resolvedForPlan(): Partial<T> {
     if (!this.hasFactoryResult) {
       return this.resolved;
     }
-
-    if (this.initialResolvedForPlan) {
-      return this.initialResolvedForPlan;
-    }
-
-    const snapshot = Object.create(null) as Partial<T>;
-    for (const key of this.initialResolvedKeys) {
-      snapshot[key as keyof T] = this.resolved[key as keyof T];
-    }
-    this.initialResolvedForPlan = snapshot;
-    return snapshot;
+    return (this.initialResolvedForPlan ??= createInitialResolvedSnapshot(
+      this.resolved,
+      this.initialResolvedKeys,
+    ));
   }
 
   private onFactoryResult(value: unknown): void {
@@ -487,6 +530,10 @@ class FullyDefinedContainerImpl<
     return true;
   }
 
+  private getPendingRoot(key: PropertyKey): Promise<void> | undefined {
+    return this.pendingRootKey === key ? this.pendingRootWork : this.pendingRoots?.get(key);
+  }
+
   private trackPendingRoot(key: PropertyKey, promise: Promise<void>): void {
     if (!this.pendingRootWork) {
       this.pendingRootKey = key;
@@ -508,31 +555,11 @@ class FullyDefinedContainerImpl<
   }
 
   private trackInflight(promise: Promise<unknown>): void {
-    if (!this.inflight) {
-      this.inflight = promise;
-      return;
-    }
-
-    if (this.inflight instanceof Set) {
-      this.inflight.add(promise);
-      return;
-    }
-
-    this.inflight = new Set([this.inflight, promise]);
+    this.inflight = addInflightWork(this.inflight, promise);
   }
 
   private untrackInflight(promise: Promise<unknown>): void {
-    if (this.inflight === promise) {
-      this.inflight = undefined;
-      return;
-    }
-
-    if (this.inflight instanceof Set) {
-      this.inflight.delete(promise);
-      if (this.inflight.size === 0) {
-        this.inflight = undefined;
-      }
-    }
+    this.inflight = removeInflightWork(this.inflight, promise);
   }
 
   private adoptAsyncFactory(key: PropertyKey, result: Promise<unknown>): void {
@@ -596,7 +623,7 @@ class FullyDefinedContainerImpl<
     }
 
     if (errors.length > 0) {
-      throw new AggregateError(errors, "Failed to dispose container resources");
+      throw createDisposeError(errors);
     }
   }
 }
@@ -674,16 +701,10 @@ export class Container<
   value(
     values: PartialValues<T, Exclude<keyof D, FactoryKeys>>,
   ): FullyDefinedContainer<T, SyncKeys<T, D, AsyncKeys>> {
-    return new FullyDefinedContainerImpl<
-      T,
-      D,
-      FactoryKeys,
-      Exclude<keyof D, FactoryKeys>,
-      SyncKeys<T, D, AsyncKeys>
-    >(
+    return new FullyDefinedContainerImpl<T, D, SyncKeys<T, D, AsyncKeys>>(
       this.dependencies,
-      this.registeredFactories,
-      values,
+      this.registeredFactories as unknown as FactoryMap<T>,
+      values as Partial<T>,
       this.overrides,
       this.planCache,
     ) as FullyDefinedContainer<T, SyncKeys<T, D, AsyncKeys>>;

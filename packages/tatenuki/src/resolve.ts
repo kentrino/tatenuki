@@ -54,74 +54,36 @@ function pop(heap: number[]): number {
   return first;
 }
 
-export async function resolve<
+function collectInitialResolved<
   T extends Record<PropertyKey, unknown>,
   D extends DependenciesOf<D, keyof T>,
-  FactoryKeys extends keyof D,
-  ValueKeys extends keyof D = never,
->(
-  dependencies: D,
-  factories: PartialFactories<T, D, FactoryKeys>,
-  values: PartialValues<T, ValueKeys>,
-): Promise<T> {
-  const result = values as T;
-  const keys = Reflect.ownKeys(dependencies) as (keyof D)[];
+  ValueKeys extends keyof D,
+>(keys: readonly (keyof D)[], values: PartialValues<T, ValueKeys>): Set<keyof T> {
   const resolved = new Set<keyof T>();
   for (const key of keys) {
     if (Object.hasOwn(values, key)) {
       resolved.add(key as keyof T);
     }
   }
-  if (resolved.size >= keys.length) {
-    return result;
-  }
+  return resolved;
+}
 
-  const initialSize = resolved.size;
-  for (const key of keys) {
-    if (resolved.has(key as keyof T)) {
-      continue;
-    }
-
-    if (dependencies[key].every((dependency) => resolved.has(dependency))) {
-      const factory: Factory<T, D, FactoryKeys> | undefined = factories[key as FactoryKeys];
-      if (!factory) {
-        throw new Error(`Factory for \`${String(key)}\` not found`);
-      }
-      result[key as keyof T] = await factory(result);
-      resolved.add(key as keyof T);
-    }
+function getRequiredFactory<F>(factories: Partial<Record<PropertyKey, F>>, key: PropertyKey): F {
+  const factory = factories[key];
+  if (!factory) {
+    throw new Error(`Factory for \`${String(key)}\` not found`);
   }
+  return factory;
+}
 
-  if (resolved.size >= keys.length) {
-    return result;
-  }
-  if (resolved.size === initialSize) {
-    throw new Error("Circular dependency");
-  }
-
+function buildDeferredGraph<
+  T extends Record<PropertyKey, unknown>,
+  D extends DependenciesOf<D, keyof T>,
+>(keys: readonly (keyof D)[], dependencies: D, resolved: ReadonlySet<keyof T>) {
   const remaining = new Int32Array(keys.length);
   remaining.fill(-1);
   const dependents = new Map<keyof T, number[]>();
-  let ready: number[] = [];
-
-  const initialize = async (index: number): Promise<void> => {
-    const key = keys[index];
-    const factory: Factory<T, D, FactoryKeys> | undefined = factories[key as FactoryKeys];
-    if (!factory) {
-      throw new Error(`Factory for \`${String(key)}\` not found`);
-    }
-    result[key as keyof T] = await factory(result);
-    resolved.add(key as keyof T);
-  };
-
-  const notifyDependents = (key: keyof T, currentIndex: number, next: number[]): void => {
-    for (const dependent of dependents.get(key) ?? []) {
-      remaining[dependent] -= 1;
-      if (remaining[dependent] === 0) {
-        push(dependent > currentIndex ? ready : next, dependent);
-      }
-    }
-  };
+  const ready: number[] = [];
 
   for (let index = 0; index < keys.length; index += 1) {
     const key = keys[index];
@@ -148,6 +110,74 @@ export async function resolve<
     }
   }
 
+  return { remaining, dependents, ready };
+}
+
+function notifyDependents<K>(
+  dependents: ReadonlyMap<K, number[]>,
+  remaining: Int32Array,
+  ready: number[],
+  next: number[],
+  key: K,
+  currentIndex: number,
+): void {
+  const keyDependents = dependents.get(key);
+  if (!keyDependents) {
+    return;
+  }
+
+  for (const dependent of keyDependents) {
+    remaining[dependent] -= 1;
+    if (remaining[dependent] === 0) {
+      push(dependent > currentIndex ? ready : next, dependent);
+    }
+  }
+}
+
+export async function resolve<
+  T extends Record<PropertyKey, unknown>,
+  D extends DependenciesOf<D, keyof T>,
+  FactoryKeys extends keyof D,
+  ValueKeys extends keyof D = never,
+>(
+  dependencies: D,
+  factories: PartialFactories<T, D, FactoryKeys>,
+  values: PartialValues<T, ValueKeys>,
+): Promise<T> {
+  const result = values as T;
+  const keys = Reflect.ownKeys(dependencies) as (keyof D)[];
+  const resolved = collectInitialResolved<T, D, ValueKeys>(keys, values);
+  if (resolved.size >= keys.length) {
+    return result;
+  }
+
+  const factoryMap = factories as Partial<Record<PropertyKey, Factory<T, D, FactoryKeys>>>;
+  const initialSize = resolved.size;
+  for (const key of keys) {
+    if (resolved.has(key as keyof T)) {
+      continue;
+    }
+
+    if (dependencies[key].every((dependency) => resolved.has(dependency))) {
+      result[key as keyof T] = await getRequiredFactory(factoryMap, key)(result);
+      resolved.add(key as keyof T);
+    }
+  }
+
+  if (resolved.size >= keys.length) {
+    return result;
+  }
+  if (resolved.size === initialSize) {
+    throw new Error("Circular dependency");
+  }
+
+  const {
+    remaining,
+    dependents,
+    ready: initialReady,
+  } = buildDeferredGraph(keys, dependencies, resolved);
+  let ready = initialReady;
+
   while (resolved.size < keys.length) {
     if (ready.length === 0) {
       throw new Error("Circular dependency");
@@ -157,8 +187,9 @@ export async function resolve<
     while (ready.length > 0) {
       const index = pop(ready);
       const key = keys[index];
-      await initialize(index);
-      notifyDependents(key as keyof T, index, deferred);
+      result[key as keyof T] = await getRequiredFactory(factoryMap, key)(result);
+      resolved.add(key as keyof T);
+      notifyDependents(dependents, remaining, ready, deferred, key as keyof T, index);
     }
     ready = deferred;
   }
@@ -178,22 +209,14 @@ export function resolveSync<
 ): T {
   const result = values as T;
   const keys = Reflect.ownKeys(dependencies) as (keyof D)[];
-  const resolved = new Set<keyof T>();
-  for (const key of keys) {
-    if (Object.hasOwn(values, key)) {
-      resolved.add(key as keyof T);
-    }
-  }
+  const resolved = collectInitialResolved<T, D, ValueKeys>(keys, values);
   if (resolved.size >= keys.length) {
     return result;
   }
 
+  const factoryMap = factories as Partial<Record<PropertyKey, SyncFactory<T, D, FactoryKeys>>>;
   const invokeSync = (key: keyof D): T[keyof T] => {
-    const factory: SyncFactory<T, D, FactoryKeys> | undefined = factories[key as FactoryKeys];
-    if (!factory) {
-      throw new Error(`Factory for \`${String(key)}\` not found`);
-    }
-    const value = factory(result);
+    const value = getRequiredFactory(factoryMap, key)(result);
     if (isThenable(value)) {
       Promise.resolve(value).catch(() => undefined);
       throw new Error(`Async factory for \`${String(key)}\` cannot be resolved synchronously`);
@@ -220,44 +243,12 @@ export function resolveSync<
     throw new Error("Circular dependency");
   }
 
-  const remaining = new Int32Array(keys.length);
-  remaining.fill(-1);
-  const dependents = new Map<keyof T, number[]>();
-  let ready: number[] = [];
-
-  const notifyDependents = (key: keyof T, currentIndex: number, next: number[]): void => {
-    for (const dependent of dependents.get(key) ?? []) {
-      remaining[dependent] -= 1;
-      if (remaining[dependent] === 0) {
-        push(dependent > currentIndex ? ready : next, dependent);
-      }
-    }
-  };
-
-  for (let index = 0; index < keys.length; index += 1) {
-    const key = keys[index];
-    if (resolved.has(key as keyof T)) {
-      continue;
-    }
-
-    let count = 0;
-    for (const dependency of dependencies[key]) {
-      if (resolved.has(dependency)) {
-        continue;
-      }
-      count += 1;
-      const dependencyDependents = dependents.get(dependency);
-      if (dependencyDependents) {
-        dependencyDependents.push(index);
-      } else {
-        dependents.set(dependency, [index]);
-      }
-    }
-    remaining[index] = count;
-    if (count === 0) {
-      push(ready, index);
-    }
-  }
+  const {
+    remaining,
+    dependents,
+    ready: initialReady,
+  } = buildDeferredGraph(keys, dependencies, resolved);
+  let ready = initialReady;
 
   while (resolved.size < keys.length) {
     if (ready.length === 0) {
@@ -270,7 +261,7 @@ export function resolveSync<
       const key = keys[index];
       result[key as keyof T] = invokeSync(key);
       resolved.add(key as keyof T);
-      notifyDependents(key as keyof T, index, deferred);
+      notifyDependents(dependents, remaining, ready, deferred, key as keyof T, index);
     }
     ready = deferred;
   }
