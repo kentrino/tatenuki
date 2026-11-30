@@ -1946,6 +1946,86 @@ describe("async factories reached through synchronous entrypoints", () => {
   });
 });
 
+describe("async factory work already in flight when a synchronous entrypoint runs", () => {
+  type Resource = { readonly id: number } & Disposable;
+
+  const buildUntypedAsyncContainer = (factory: () => Promise<Resource>) =>
+    defineContainer<{ resource: Resource }>()
+      .graph({ resource: [] })
+      .factories({ resource: factory as unknown as () => Resource })
+      .build({});
+
+  const countingFactory = () => {
+    const disposeResource = vi.fn();
+    const state = { created: 0, disposeResource };
+    const factory = async (): Promise<Resource> => {
+      state.created += 1;
+      return { id: state.created, [Symbol.dispose]: disposeResource };
+    };
+    return { state, factory };
+  };
+
+  it("does not start the factory again when getSync() is repeated before it settles", async () => {
+    const { state, factory } = countingFactory();
+    const container = buildUntypedAsyncContainer(factory);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(() => container.getSync("resource")).toThrow(
+        "Async factory for resource cannot be resolved synchronously",
+      );
+    }
+    expect(() => container.resolveAllSync()).toThrow(
+      "Async factory for resource cannot be resolved synchronously",
+    );
+    expect(state.created).toBe(1);
+
+    await expect(container.get("resource")).resolves.toMatchObject({ id: 1 });
+    await container.dispose();
+    expect(state.disposeResource).toHaveBeenCalledOnce();
+  });
+
+  it("does not start the factory again when get() is already resolving it", async () => {
+    const { state, factory } = countingFactory();
+    const container = buildUntypedAsyncContainer(factory);
+
+    const inflight = container.get("resource");
+    expect(() => container.getSync("resource")).toThrow(
+      "Async factory for resource cannot be resolved synchronously",
+    );
+    expect(state.created).toBe(1);
+
+    const resource = await inflight;
+    expect(resource.id).toBe(1);
+    expect(container.getSync("resource")).toBe(resource);
+  });
+
+  it("allows disposeSync() as soon as a get() that joined the adopted work has settled", async () => {
+    const { state, factory } = countingFactory();
+    const container = buildUntypedAsyncContainer(factory);
+
+    expect(() => container.getSync("resource")).toThrow(
+      "Async factory for resource cannot be resolved synchronously",
+    );
+    await container.get("resource");
+
+    container.disposeSync();
+    expect(state.disposeResource).toHaveBeenCalledOnce();
+  });
+
+  it("allows disposeSync() as soon as a get() that joined rejected adopted work has settled", async () => {
+    const container = buildUntypedAsyncContainer(async () => {
+      throw new Error("boom");
+    });
+
+    expect(() => container.getSync("resource")).toThrow(
+      "Async factory for resource cannot be resolved synchronously",
+    );
+    await expect(container.get("resource")).rejects.toThrow("boom");
+
+    expect(() => container.disposeSync()).not.toThrow();
+  });
+});
+
 describe("disposal outcome across dispose() and disposeSync()", () => {
   const buildFailingContainer = (error: Error) => {
     const container = defineContainer<{ resource: Disposable }>()

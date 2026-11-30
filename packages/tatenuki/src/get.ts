@@ -211,11 +211,20 @@ export function runGetPlanSync<T extends UnknownObject>(
   plan: readonly PropertyKey[],
   onFactoryResult?: (value: unknown) => void,
   onAsyncFactory?: (key: PropertyKey, result: Promise<unknown>) => void,
+  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
 ): void {
   for (let index = 0; index < plan.length; index += 1) {
     const dependencyKey = plan[index];
     if (Object.hasOwn(resolved, dependencyKey)) {
       continue;
+    }
+
+    // Async work for this key is already running, so starting the factory again would
+    // create a second instance and leave two completions racing for the same slot.
+    if (pending !== undefined && pending.size > 0 && pending.has(dependencyKey)) {
+      throw new Error(
+        `Async factory for ${String(dependencyKey)} cannot be resolved synchronously`,
+      );
     }
 
     const factory = factories[dependencyKey as keyof T];

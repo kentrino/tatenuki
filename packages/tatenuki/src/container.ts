@@ -258,6 +258,7 @@ class FullyDefinedContainerImpl<
       this.getPlan(key),
       (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
       (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result)),
+      this.pending,
     );
     return this.resolved[key] as T[K];
   }
@@ -314,6 +315,7 @@ class FullyDefinedContainerImpl<
         plan,
         (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
         (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result)),
+        this.pending,
       );
     }
 
@@ -536,17 +538,24 @@ class FullyDefinedContainerImpl<
   private adoptAsyncFactory(key: PropertyKey, result: Promise<unknown>): void {
     const pending = (this.pending ??= new Map());
     pending.set(key, result);
-    const work = result
-      .then((value) => {
-        this.onFactoryResult(value);
-        this.resolved[key as keyof T] = value as T[keyof T];
-      })
-      .finally(() => {
+    // One reaction on `result` clears the bookkeeping, so it is gone before any get() that
+    // joined this work resumes; dispose() still waits on `work` until the value is recorded.
+    const work: Promise<void> = result.then(
+      (value) => {
+        try {
+          this.onFactoryResult(value);
+          this.resolved[key as keyof T] = value as T[keyof T];
+        } finally {
+          pending.delete(key);
+          this.untrackInflight(work);
+        }
+      },
+      () => {
         pending.delete(key);
-      });
+        this.untrackInflight(work);
+      },
+    );
     this.trackInflight(work);
-    const settle = (): void => this.untrackInflight(work);
-    work.then(settle, settle);
   }
 
   private async disposeAll(): Promise<void> {
