@@ -139,13 +139,14 @@ class FullyDefinedContainerImpl<
 > implements FullyDefinedContainer<T> {
   private readonly dependencies: D;
   private readonly registeredFactories: PartialFactories<T, D, FactoryKeys>;
-  private readonly pending = new Map<PropertyKey, Promise<unknown>>();
+  private pending: Map<PropertyKey, Promise<unknown>> | undefined;
   private pendingRootKey: PropertyKey | undefined;
   private pendingRootWork: Promise<void> | undefined;
   private pendingRoots: Map<PropertyKey, Promise<void>> | undefined;
   private known: unknown[] | Set<unknown> | undefined;
   private owned: DisposableValue[] | undefined;
   private inflight: Promise<unknown> | Set<Promise<unknown>> | undefined;
+  private handleFactoryResult: ((value: unknown) => void) | undefined;
   private readonly planCache: GetPlanCache;
   private readonly initialResolvedKeys: readonly PropertyKey[];
   private initialResolvedForPlan: Partial<T> | undefined;
@@ -189,8 +190,8 @@ class FullyDefinedContainerImpl<
       this.resolved,
       this.registeredFactories as unknown as Partial<Record<keyof T, (dependencies: T) => unknown>>,
       this.getPlan(key),
-      this.pending,
-      (value) => this.onFactoryResult(value),
+      (this.pending ??= new Map()),
+      (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
     );
     if (!pendingWork) {
       return this.resolved[key] as T[K];
@@ -219,7 +220,7 @@ class FullyDefinedContainerImpl<
       this.registeredFactories as unknown as Partial<Record<keyof T, (dependencies: T) => unknown>>,
       this.getPlan(key),
       this.pending,
-      (value) => this.onFactoryResult(value),
+      (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
     );
     return this.resolved[key] as T[K];
   }
@@ -237,8 +238,8 @@ class FullyDefinedContainerImpl<
           Record<keyof T, (dependencies: T) => unknown>
         >,
         plan,
-        this.pending,
-        (value) => this.onFactoryResult(value),
+        (this.pending ??= new Map()),
+        (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
         () => {
           if (this.lifecycle.state) {
             throw new Error("Container is disposed");
@@ -275,7 +276,7 @@ class FullyDefinedContainerImpl<
         >,
         plan,
         this.pending,
-        (value) => this.onFactoryResult(value),
+        (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
         () => {
           if (this.lifecycle.state) {
             throw new Error("Container is disposed");
