@@ -7,10 +7,13 @@ import {
 } from "./get.ts";
 import { resolve, resolveSync } from "./resolve.ts";
 import type {
+  AsyncFactoryKeys,
   DependenciesOf,
+  Factory,
   PartialFactories,
   PartialSyncFactories,
   PartialValues,
+  SyncKeys,
 } from "./type.ts";
 
 type DisposableValue = {
@@ -35,25 +38,60 @@ type ContainerLifecycle = {
   state: undefined | typeof DISPOSED_SYNC | DisposeFailure | Promise<void>;
 };
 
-export interface ResolvedContainer<T extends Record<PropertyKey, unknown>> {
+type HasAsyncDispose<V> = 0 extends 1 & V
+  ? true
+  : [V] extends [never]
+    ? false
+    : V extends { readonly [Symbol.asyncDispose]: (...arguments_: never[]) => unknown }
+      ? true
+      : false;
+
+type CanSyncAll<T extends Record<PropertyKey, unknown>, Sync extends keyof T> = [
+  Exclude<keyof T, Sync>,
+] extends [never]
+  ? true
+  : false;
+
+type CanSyncDispose<T extends Record<PropertyKey, unknown>, Sync extends keyof T = keyof T> = [
+  Exclude<keyof T, Sync>,
+] extends [never]
+  ? true extends HasAsyncDispose<T[keyof T]>
+    ? false
+    : true
+  : false;
+
+export type ResolvedContainer<T extends Record<PropertyKey, unknown>> = {
   get<K extends keyof T>(key: K): T[K];
   dispose(): Promise<void>;
-  disposeSync(): void;
   [Symbol.asyncDispose](): Promise<void>;
-  [Symbol.dispose](): void;
-}
+} & (CanSyncDispose<T> extends true
+  ? {
+      disposeSync(): void;
+      [Symbol.dispose](): void;
+    }
+  : unknown);
 
-export interface FullyDefinedContainer<T extends Record<PropertyKey, unknown>> {
+export type FullyDefinedContainer<
+  T extends Record<PropertyKey, unknown>,
+  Sync extends keyof T = never,
+> = {
   readonly resolved: Partial<T>;
   get<K extends keyof T>(key: K): Promise<T[K]>;
-  getSync<K extends keyof T>(key: K): T[K];
+  getSync<K extends Sync>(key: K): T[K];
   resolveAll(): Promise<ResolvedContainer<T>>;
-  resolveAllSync(): ResolvedContainer<T>;
   dispose(): Promise<void>;
-  disposeSync(): void;
   [Symbol.asyncDispose](): Promise<void>;
-  [Symbol.dispose](): void;
-}
+} & (CanSyncAll<T, Sync> extends true
+  ? {
+      resolveAllSync(): ResolvedContainer<T>;
+    }
+  : unknown) &
+  (CanSyncDispose<T, Sync> extends true
+    ? {
+        disposeSync(): void;
+        [Symbol.dispose](): void;
+      }
+    : unknown);
 
 const KNOWN_VALUE_ARRAY_LIMIT = 8;
 const RESOLVE_ALL_PLAN_KEY = Symbol("resolveAll");
@@ -87,9 +125,7 @@ function isDisposable(value: unknown): value is DisposableValue {
   );
 }
 
-class ResolvedContainerImpl<
-  T extends Record<PropertyKey, unknown>,
-> implements ResolvedContainer<T> {
+class ResolvedContainerImpl<T extends Record<PropertyKey, unknown>> {
   private readonly values: T;
   private readonly lifecycle: ContainerLifecycle;
   private readonly disposeContainer: () => Promise<void>;
@@ -136,7 +172,8 @@ class FullyDefinedContainerImpl<
   D extends DependenciesOf<D, keyof T>,
   FactoryKeys extends keyof D = never,
   ValueKeys extends keyof D = never,
-> implements FullyDefinedContainer<T> {
+  Sync extends keyof T = never,
+> {
   private readonly dependencies: D;
   private readonly registeredFactories: PartialFactories<T, D, FactoryKeys>;
   private pending: Map<PropertyKey, Promise<unknown>> | undefined;
@@ -206,7 +243,7 @@ class FullyDefinedContainerImpl<
     }
   }
 
-  getSync<K extends keyof T>(key: K): T[K] {
+  getSync<K extends Sync>(key: K): T[K] {
     if (this.lifecycle.state) {
       throw new Error("Container is disposed");
     }
@@ -219,7 +256,6 @@ class FullyDefinedContainerImpl<
       this.resolved,
       this.registeredFactories as unknown as Partial<Record<keyof T, (dependencies: T) => unknown>>,
       this.getPlan(key),
-      this.pending,
       (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
     );
     return this.resolved[key] as T[K];
@@ -259,7 +295,7 @@ class FullyDefinedContainerImpl<
       this.lifecycle,
       () => this.dispose(),
       () => this.disposeSync(),
-    );
+    ) as ResolvedContainer<T>;
   }
 
   resolveAllSync(): ResolvedContainer<T> {
@@ -275,13 +311,7 @@ class FullyDefinedContainerImpl<
           Record<keyof T, (dependencies: T) => unknown>
         >,
         plan,
-        this.pending,
         (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
-        () => {
-          if (this.lifecycle.state) {
-            throw new Error("Container is disposed");
-          }
-        },
       );
     }
 
@@ -290,7 +320,7 @@ class FullyDefinedContainerImpl<
       this.lifecycle,
       () => this.dispose(),
       () => this.disposeSync(),
-    );
+    ) as ResolvedContainer<T>;
   }
 
   dispose(): Promise<void> {
@@ -555,6 +585,7 @@ export class Container<
   D extends DependenciesOf<D, keyof T>,
   FactoryKeys extends keyof D = never,
   ValueKeys extends keyof D = never,
+  AsyncKeys extends keyof D = FactoryKeys,
 > {
   private readonly dependencies: D;
   private readonly registeredFactories: PartialFactories<T, D, FactoryKeys>;
@@ -574,44 +605,72 @@ export class Container<
     this.overrides = overrides;
   }
 
-  factory<NewFactoryKeys extends keyof D>(
-    factories: PartialFactories<T, D, NewFactoryKeys>,
-  ): Container<T, D, FactoryKeys | NewFactoryKeys, ValueKeys> {
-    return new Container<T, D, FactoryKeys | NewFactoryKeys, ValueKeys>(
+  factory<F extends { [P in keyof D]?: Factory<T, D, P> }>(
+    factories: F & { [P in keyof F]: P extends keyof D ? Factory<T, D, P> : never },
+  ): Container<
+    T,
+    D,
+    FactoryKeys | (keyof F & keyof D),
+    ValueKeys,
+    Exclude<AsyncKeys, keyof F> | AsyncFactoryKeys<T, D, F>
+  > {
+    return new Container<
+      T,
+      D,
+      FactoryKeys | (keyof F & keyof D),
+      ValueKeys,
+      Exclude<AsyncKeys, keyof F> | AsyncFactoryKeys<T, D, F>
+    >(
       this.dependencies,
       {
         ...this.registeredFactories,
         ...factories,
-      } as PartialFactories<T, D, FactoryKeys | NewFactoryKeys>,
+      } as PartialFactories<T, D, FactoryKeys | (keyof F & keyof D)>,
       this.values,
       this.overrides,
     );
   }
 
-  factories<NewFactoryKeys extends keyof D>(
-    factories: PartialFactories<T, D, NewFactoryKeys>,
-  ): Container<T, D, FactoryKeys | NewFactoryKeys, ValueKeys> {
+  factories<F extends { [P in keyof D]?: Factory<T, D, P> }>(
+    factories: F & { [P in keyof F]: P extends keyof D ? Factory<T, D, P> : never },
+  ): Container<
+    T,
+    D,
+    FactoryKeys | (keyof F & keyof D),
+    ValueKeys,
+    Exclude<AsyncKeys, keyof F> | AsyncFactoryKeys<T, D, F>
+  > {
     return this.factory(factories);
   }
 
-  override(overrides: Partial<T>): Container<T, D, FactoryKeys, ValueKeys> {
+  override(overrides: Partial<T>): Container<T, D, FactoryKeys, ValueKeys, AsyncKeys> {
     return new Container(this.dependencies, this.registeredFactories, this.values, {
       ...this.overrides,
       ...overrides,
     });
   }
 
-  value(values: PartialValues<T, Exclude<keyof D, FactoryKeys>>): FullyDefinedContainer<T> {
-    return new FullyDefinedContainerImpl(
+  value(
+    values: PartialValues<T, Exclude<keyof D, FactoryKeys>>,
+  ): FullyDefinedContainer<T, SyncKeys<T, D, AsyncKeys>> {
+    return new FullyDefinedContainerImpl<
+      T,
+      D,
+      FactoryKeys,
+      Exclude<keyof D, FactoryKeys>,
+      SyncKeys<T, D, AsyncKeys>
+    >(
       this.dependencies,
       this.registeredFactories,
       values,
       this.overrides,
       this.planCache,
-    );
+    ) as FullyDefinedContainer<T, SyncKeys<T, D, AsyncKeys>>;
   }
 
-  build(values: PartialValues<T, Exclude<keyof D, FactoryKeys>>): FullyDefinedContainer<T> {
+  build(
+    values: PartialValues<T, Exclude<keyof D, FactoryKeys>>,
+  ): FullyDefinedContainer<T, SyncKeys<T, D, AsyncKeys>> {
     return this.value(values);
   }
 
@@ -627,7 +686,10 @@ export class Container<
     );
   }
 
-  resolveSync(values: PartialValues<T, Exclude<keyof D, FactoryKeys>>): T {
+  resolveSync(
+    this: [AsyncKeys] extends [never] ? Container<T, D, FactoryKeys, ValueKeys, AsyncKeys> : never,
+    values: PartialValues<T, Exclude<keyof D, FactoryKeys>>,
+  ): T {
     const valuesWithOverrides = {
       ...values,
       ...this.overrides,

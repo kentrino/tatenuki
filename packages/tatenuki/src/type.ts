@@ -67,6 +67,33 @@ export type PartialFactories<
   [P in K]: Factory<T, D, P>;
 };
 
+type IsAsyncFactoryReturn<R, TargetValue> = 0 extends 1 & R
+  ? true
+  : unknown extends R
+    ? unknown extends TargetValue
+      ? true
+      : [Extract<TargetValue, PromiseLike<unknown>>] extends [never]
+        ? false
+        : true
+    : [Extract<R, PromiseLike<unknown>>] extends [never]
+      ? false
+      : true;
+
+export type AsyncFactoryKeys<T extends UnknownObject, D extends DependenciesOf<D, keyof T>, F> = {
+  [P in keyof F & keyof D]: F[P] extends (dependencies: Pick<T, D[P][number] & keyof T>) => infer R
+    ? IsAsyncFactoryReturn<R, P extends keyof T ? T[P] : unknown> extends true
+      ? P
+      : never
+    : P;
+}[keyof F & keyof D];
+
+export type SyncKeys<T extends object, D extends object, AsyncKeys extends keyof D = never> = ([
+  AsyncKeys,
+] extends [never]
+  ? keyof D & keyof T
+  : Exclude<keyof D & keyof T, AsyncKeys | DependantsOfRecursive<D, AsyncKeys>>) &
+  keyof T;
+
 type NoDependencyKeys<T extends Record<string, readonly string[]>> = {
   [K in keyof T]: T[K] extends readonly never[] ? K : never;
 }[keyof T];

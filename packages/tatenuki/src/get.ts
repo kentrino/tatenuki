@@ -209,21 +209,12 @@ export function runGetPlanSync<T extends UnknownObject>(
   resolved: Partial<T>,
   factories: Partial<Record<keyof T, UnknownFactory<T>>>,
   plan: readonly PropertyKey[],
-  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
   onFactoryResult?: (value: unknown) => void,
-  beforeEach?: () => void,
 ): void {
   for (let index = 0; index < plan.length; index += 1) {
     const dependencyKey = plan[index];
-    beforeEach?.();
     if (Object.hasOwn(resolved, dependencyKey)) {
       continue;
-    }
-
-    if (pending !== undefined && pending.size > 0 && pending.has(dependencyKey)) {
-      throw new Error(
-        `Async dependency ${String(dependencyKey)} is pending and cannot be resolved synchronously`,
-      );
     }
 
     const factory = factories[dependencyKey as keyof T];
@@ -249,7 +240,6 @@ export function getSync<T extends UnknownObject, K extends keyof T>(
   resolved: Partial<T>,
   factories: Partial<Record<keyof T, UnknownFactory<T>>>,
   key: K,
-  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
   onFactoryResult?: (value: unknown) => void,
 ): T[K] {
   if (Object.hasOwn(resolved, key)) {
@@ -257,7 +247,7 @@ export function getSync<T extends UnknownObject, K extends keyof T>(
   }
 
   const plan = createGetPlan(graph, resolved, key);
-  return getSyncWithPlan(resolved, factories, key, plan, pending, onFactoryResult);
+  return getSyncWithPlan(resolved, factories, key, plan, onFactoryResult);
 }
 
 export function getSyncWithPlan<T extends UnknownObject, K extends keyof T>(
@@ -265,10 +255,9 @@ export function getSyncWithPlan<T extends UnknownObject, K extends keyof T>(
   factories: Partial<Record<keyof T, UnknownFactory<T>>>,
   key: K,
   plan: readonly PropertyKey[],
-  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
   onFactoryResult?: (value: unknown) => void,
 ): T[K] {
-  runGetPlanSync(resolved, factories, plan, pending, onFactoryResult);
+  runGetPlanSync(resolved, factories, plan, onFactoryResult);
   return resolved[key] as T[K];
 }
 
