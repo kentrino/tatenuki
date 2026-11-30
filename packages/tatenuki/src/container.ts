@@ -1,9 +1,10 @@
 import {
   createGetPlan,
   createResolveAllPlan,
+  createSyncAsyncFactoryError,
   resolveWithPlan,
   runGetPlan,
-  runGetPlanSync,
+  startGetPlanSync,
 } from "./get.ts";
 import { resolve, resolveSync } from "./resolve.ts";
 import type {
@@ -263,7 +264,6 @@ class FullyDefinedContainerImpl<
   private known: KnownValues | undefined;
   private owned: DisposableValue[] | undefined;
   private handleFactoryResult: ((value: unknown) => void) | undefined;
-  private handleAsyncFactory: ((key: PropertyKey, result: Promise<unknown>) => void) | undefined;
   private disposePromise: Promise<void> | undefined;
   private readonly lifecycle: ContainerLifecycle = { state: undefined };
 
@@ -323,14 +323,7 @@ class FullyDefinedContainerImpl<
       return this.resolved[key] as T[K];
     }
 
-    runGetPlanSync(
-      this.resolved,
-      this.factories,
-      this.getPlan(key),
-      this.getFactoryResultHandler(),
-      this.getAsyncFactoryHandler(),
-      this.pending,
-    );
+    this.runPlanSync(this.getPlan(key));
     return this.resolved[key] as T[K];
   }
 
@@ -363,14 +356,7 @@ class FullyDefinedContainerImpl<
 
     const plan = this.getResolveAllPlan();
     if (plan.length > 0) {
-      runGetPlanSync(
-        this.resolved,
-        this.factories,
-        plan,
-        this.getFactoryResultHandler(),
-        this.getAsyncFactoryHandler(),
-        this.pending,
-      );
+      this.runPlanSync(plan);
     }
 
     return this.createResolvedContainer();
@@ -435,6 +421,9 @@ class FullyDefinedContainerImpl<
     if (errors.length > 0) {
       const aggregateError = createDisposeError(errors);
       this.lifecycle.state = { error: aggregateError };
+      // A resource that called dispose() while being released cached a fulfilled promise
+      // from the provisional "disposed" state; drop it so dispose() reports this failure.
+      this.disposePromise = undefined;
       throw aggregateError;
     }
   }
@@ -466,8 +455,20 @@ class FullyDefinedContainerImpl<
     return (this.handleFactoryResult ??= (value) => this.onFactoryResult(value));
   }
 
-  private getAsyncFactoryHandler(): (key: PropertyKey, result: Promise<unknown>) => void {
-    return (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result));
+  private runPlanSync(plan: readonly PropertyKey[]): void {
+    const started = startGetPlanSync(
+      this.resolved,
+      this.factories,
+      plan,
+      this.getFactoryResultHandler(),
+      this.pending,
+    );
+    if (started) {
+      // The factory is already running, so keep its work: a later get() joins it and
+      // dispose() waits for it and releases what it creates.
+      this.adoptAsyncFactory(started.key, started.result);
+      throw createSyncAsyncFactoryError(started.key);
+    }
   }
 
   private getPlan(key: PropertyKey): readonly PropertyKey[] {

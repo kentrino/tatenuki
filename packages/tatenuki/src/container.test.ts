@@ -1879,15 +1879,15 @@ describe("resolution", () => {
   });
 });
 
+type Resource = { readonly id: number } & Disposable;
+
+const buildUntypedAsyncContainer = (factory: () => Promise<Resource>) =>
+  defineContainer<{ resource: Resource }>()
+    .graph({ resource: [] })
+    .factories({ resource: factory as unknown as () => Resource })
+    .build({});
+
 describe("async factories reached through synchronous entrypoints", () => {
-  type Resource = { readonly id: number } & Disposable;
-
-  const buildUntypedAsyncContainer = (factory: () => Promise<Resource>) =>
-    defineContainer<{ resource: Resource }>()
-      .graph({ resource: [] })
-      .factories({ resource: factory as unknown as () => Resource })
-      .build({});
-
   it("keeps the started factory work so a later get() reuses it and dispose() releases it", async () => {
     const disposeResource = vi.fn();
     let created = 0;
@@ -1947,14 +1947,6 @@ describe("async factories reached through synchronous entrypoints", () => {
 });
 
 describe("async factory work already in flight when a synchronous entrypoint runs", () => {
-  type Resource = { readonly id: number } & Disposable;
-
-  const buildUntypedAsyncContainer = (factory: () => Promise<Resource>) =>
-    defineContainer<{ resource: Resource }>()
-      .graph({ resource: [] })
-      .factories({ resource: factory as unknown as () => Resource })
-      .build({});
-
   const countingFactory = () => {
     const disposeResource = vi.fn();
     const state = { created: 0, disposeResource };
@@ -1997,6 +1989,29 @@ describe("async factory work already in flight when a synchronous entrypoint run
     const resource = await inflight;
     expect(resource.id).toBe(1);
     expect(container.getSync("resource")).toBe(resource);
+  });
+
+  it("does not start an in-flight dependency again when getSync() asks for its dependent", async () => {
+    const { state, factory } = countingFactory();
+    const createDependent = vi.fn((deps: { resource: Resource }) => deps.resource.id * 10);
+    const container = defineContainer<{ resource: Resource; dependent: number }>()
+      .graph({ resource: [], dependent: ["resource"] })
+      .factories({
+        resource: factory as unknown as () => Resource,
+        dependent: createDependent,
+      })
+      .build({});
+
+    const inflight = container.get("resource");
+    expect(() => container.getSync("dependent")).toThrow(
+      "Async factory for resource cannot be resolved synchronously",
+    );
+    expect(state.created).toBe(1);
+    expect(createDependent).not.toHaveBeenCalled();
+
+    await inflight;
+    expect(container.getSync("dependent")).toBe(10);
+    expect(state.created).toBe(1);
   });
 
   it("allows disposeSync() as soon as a get() that joined the adopted work has settled", async () => {
@@ -2066,6 +2081,34 @@ describe("disposal outcome across dispose() and disposeSync()", () => {
       (error: unknown) => error,
     );
     expect(caught).toBeInstanceOf(AggregateError);
+    expect(() => container.disposeSync()).toThrow(caught as Error);
+  });
+
+  it("reports a synchronous disposal failure from dispose() even when a resource re-entered it", async () => {
+    const reentered: Promise<void>[] = [];
+    const container = defineContainer<{ resource: Disposable }>()
+      .graph({ resource: [] })
+      .factories({
+        resource: () => ({
+          [Symbol.dispose]() {
+            reentered.push(container.dispose());
+            throw new Error("cleanup failed");
+          },
+        }),
+      })
+      .build({});
+    container.getSync("resource");
+
+    let caught: unknown;
+    try {
+      container.disposeSync();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect(reentered).toHaveLength(1);
+
+    await expect(container.dispose()).rejects.toBe(caught);
     expect(() => container.disposeSync()).toThrow(caught as Error);
   });
 
