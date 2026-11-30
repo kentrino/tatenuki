@@ -28,14 +28,14 @@ type GetPlanEntry = {
 
 type GetPlanCache = Map<PropertyKey, GetPlanEntry[]>;
 
-const DISPOSED_SYNC = Symbol("disposedSync");
-
 type DisposeFailure = {
   readonly error: unknown;
 };
 
+// `undefined` while the container is live. Every other value means disposal has started, so
+// a truthiness check is enough to reject further use.
 type ContainerLifecycle = {
-  state: undefined | typeof DISPOSED_SYNC | DisposeFailure | Promise<void>;
+  state: undefined | "disposing" | "disposed" | DisposeFailure;
 };
 
 type HasAsyncDispose<V> = 0 extends 1 & V
@@ -184,12 +184,12 @@ class FullyDefinedContainerImpl<
   private owned: DisposableValue[] | undefined;
   private inflight: Promise<unknown> | Set<Promise<unknown>> | undefined;
   private handleFactoryResult: ((value: unknown) => void) | undefined;
+  private handleAsyncFactory: ((key: PropertyKey, result: Promise<unknown>) => void) | undefined;
+  private disposePromise: Promise<void> | undefined;
   private readonly planCache: GetPlanCache;
   private readonly initialResolvedKeys: readonly PropertyKey[];
   private initialResolvedForPlan: Partial<T> | undefined;
   private hasFactoryResult = false;
-  private disposingAsync = false;
-  private asyncDisposeFailure: DisposeFailure | undefined;
   private readonly lifecycle: ContainerLifecycle = { state: undefined };
   readonly resolved: Partial<T>;
 
@@ -257,6 +257,7 @@ class FullyDefinedContainerImpl<
       this.registeredFactories as unknown as Partial<Record<keyof T, (dependencies: T) => unknown>>,
       this.getPlan(key),
       (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
+      (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result)),
     );
     return this.resolved[key] as T[K];
   }
@@ -312,6 +313,7 @@ class FullyDefinedContainerImpl<
         >,
         plan,
         (this.handleFactoryResult ??= (value) => this.onFactoryResult(value)),
+        (this.handleAsyncFactory ??= (key, result) => this.adoptAsyncFactory(key, result)),
       );
     }
 
@@ -324,42 +326,32 @@ class FullyDefinedContainerImpl<
   }
 
   dispose(): Promise<void> {
-    const state = this.lifecycle.state;
-    if (state instanceof Promise) {
-      return state;
-    }
-    if (state === DISPOSED_SYNC) {
-      const resolved = Promise.resolve();
-      this.lifecycle.state = resolved;
-      return resolved;
-    }
-    if (state !== undefined) {
-      const rejected = Promise.reject(state.error);
-      rejected.catch(() => undefined);
-      this.lifecycle.state = rejected;
-      return rejected;
+    if (this.disposePromise) {
+      return this.disposePromise;
     }
 
-    const promise = this.disposeAll();
-    this.lifecycle.state = promise;
-    return promise;
+    const state = this.lifecycle.state;
+    if (state === undefined) {
+      this.disposePromise = this.disposeAll();
+    } else if (state === "disposed") {
+      this.disposePromise = Promise.resolve();
+    } else {
+      // Only disposeSync() settles the state without creating the promise, so "disposing"
+      // cannot reach here and the remaining case is its recorded failure.
+      const rejected = Promise.reject((state as DisposeFailure).error);
+      rejected.catch(() => undefined);
+      this.disposePromise = rejected;
+    }
+    return this.disposePromise;
   }
 
   disposeSync(): void {
     const state = this.lifecycle.state;
-    if (state === DISPOSED_SYNC) {
+    if (state === "disposed") {
       return;
     }
-    if (state instanceof Promise) {
-      if (this.disposingAsync) {
-        throw new Error(
-          "Cannot dispose container synchronously while async disposal is in progress",
-        );
-      }
-      if (this.asyncDisposeFailure) {
-        throw this.asyncDisposeFailure.error;
-      }
-      return;
+    if (state === "disposing") {
+      throw new Error("Cannot dispose container synchronously while async disposal is in progress");
     }
     if (state !== undefined) {
       throw state.error;
@@ -374,7 +366,7 @@ class FullyDefinedContainerImpl<
       throw new Error("Cannot dispose async resource synchronously");
     }
 
-    this.lifecycle.state = DISPOSED_SYNC;
+    this.lifecycle.state = "disposed";
     this.owned = undefined;
     if (!owned) {
       return;
@@ -541,41 +533,61 @@ class FullyDefinedContainerImpl<
     }
   }
 
+  private adoptAsyncFactory(key: PropertyKey, result: Promise<unknown>): void {
+    const pending = (this.pending ??= new Map());
+    pending.set(key, result);
+    const work = result
+      .then((value) => {
+        this.onFactoryResult(value);
+        this.resolved[key as keyof T] = value as T[keyof T];
+      })
+      .finally(() => {
+        pending.delete(key);
+      });
+    this.trackInflight(work);
+    const settle = (): void => this.untrackInflight(work);
+    work.then(settle, settle);
+  }
+
   private async disposeAll(): Promise<void> {
-    this.disposingAsync = true;
+    this.lifecycle.state = "disposing";
     try {
-      const inflight = this.inflight;
-      if (inflight) {
-        await Promise.allSettled(inflight instanceof Set ? inflight : [inflight]);
-      }
+      await this.disposeOwned();
+      this.lifecycle.state = "disposed";
+    } catch (error) {
+      this.lifecycle.state = { error };
+      throw error;
+    }
+  }
 
-      const owned = this.owned;
-      this.owned = undefined;
-      if (!owned) {
-        return;
-      }
+  private async disposeOwned(): Promise<void> {
+    const inflight = this.inflight;
+    if (inflight) {
+      await Promise.allSettled(inflight instanceof Set ? inflight : [inflight]);
+    }
 
-      const errors: unknown[] = [];
-      for (const value of owned.toReversed()) {
-        try {
-          const asyncDispose = value[Symbol.asyncDispose];
-          if (asyncDispose) {
-            await asyncDispose.call(value);
-          } else {
-            value[Symbol.dispose]?.();
-          }
-        } catch (error) {
-          errors.push(error);
+    const owned = this.owned;
+    this.owned = undefined;
+    if (!owned) {
+      return;
+    }
+
+    const errors: unknown[] = [];
+    for (const value of owned.toReversed()) {
+      try {
+        const asyncDispose = value[Symbol.asyncDispose];
+        if (asyncDispose) {
+          await asyncDispose.call(value);
+        } else {
+          value[Symbol.dispose]?.();
         }
+      } catch (error) {
+        errors.push(error);
       }
+    }
 
-      if (errors.length > 0) {
-        const aggregateError = new AggregateError(errors, "Failed to dispose container resources");
-        this.asyncDisposeFailure = { error: aggregateError };
-        throw aggregateError;
-      }
-    } finally {
-      this.disposingAsync = false;
+    if (errors.length > 0) {
+      throw new AggregateError(errors, "Failed to dispose container resources");
     }
   }
 }

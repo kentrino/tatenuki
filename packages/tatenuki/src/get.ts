@@ -210,6 +210,7 @@ export function runGetPlanSync<T extends UnknownObject>(
   factories: Partial<Record<keyof T, UnknownFactory<T>>>,
   plan: readonly PropertyKey[],
   onFactoryResult?: (value: unknown) => void,
+  onAsyncFactory?: (key: PropertyKey, result: Promise<unknown>) => void,
 ): void {
   for (let index = 0; index < plan.length; index += 1) {
     const dependencyKey = plan[index];
@@ -224,7 +225,14 @@ export function runGetPlanSync<T extends UnknownObject>(
 
     const factoryResult = factory(resolved as T);
     if (isThenable(factoryResult)) {
-      Promise.resolve(factoryResult).catch(() => undefined);
+      // The factory has already started. An owner that can finish the work takes it over;
+      // without one the result is unreachable, so only its rejection is silenced.
+      const pendingResult = Promise.resolve(factoryResult);
+      if (onAsyncFactory) {
+        onAsyncFactory(dependencyKey, pendingResult);
+      } else {
+        pendingResult.catch(() => undefined);
+      }
       throw new Error(
         `Async factory for ${String(dependencyKey)} cannot be resolved synchronously`,
       );
