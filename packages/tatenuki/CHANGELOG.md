@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.0](https://github.com/kentrino/tatenuki/compare/tatenuki-v0.3.0...tatenuki-v0.4.0) (2026-11-30)
+
+
+### Features
+
+* **tatenuki:** add synchronous resolution and disposal APIs ([cc5de7a](https://github.com/kentrino/tatenuki/commit/cc5de7a1570a97a8fb9f9c80b0b08902c5717301))
+* **tatenuki:** track synchronous dependency subgraphs at the type level ([c839c48](https://github.com/kentrino/tatenuki/commit/c839c48b091fd527ed8a808dc176174277bd792a))
+
+
+### Bug Fixes
+
+* **tatenuki:** export FullyDefinedContainer for public builder return types ([105518f](https://github.com/kentrino/tatenuki/commit/105518f4d5797fe4d1bb9082c07c6daba1508bcb))
+
+
+### Performance
+
+* **tatenuki:** defer pending map and factory callback allocation ([1db437e](https://github.com/kentrino/tatenuki/commit/1db437ee8bb3ad903e8f6a3cea5c23a95cf2bad9))
+
 ## [0.3.0](https://github.com/kentrino/tatenuki/compare/tatenuki-v0.2.0...tatenuki-v0.3.0) (2026-09-09)
 
 
