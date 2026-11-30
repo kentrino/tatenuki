@@ -13,5 +13,6 @@ export type {
   PartialSyncFactories,
   PartialValues,
   SyncFactory,
+  SyncKeys,
   ValueOf,
 } from "./type.ts";

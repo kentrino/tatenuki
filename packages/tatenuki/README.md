@@ -60,7 +60,7 @@ const builder = defineContainer<Definition>()
 
 export function createContainer(
   values: ValueOf<Definition, typeof dependencies>,
-): FullyDefinedContainer<Definition> {
+): FullyDefinedContainer<Definition, keyof Definition> {
   return builder.build(values);
 }
 ```
@@ -161,17 +161,19 @@ from the original.
 
 ## Lazy resolution
 
-Calling `build()` creates a `FullyDefinedContainer<Definition>`. `get()` resolves
-only the requested dependency and its transitive dependencies. Resolved values
-are cached within that container.
+Calling `build()` creates a `FullyDefinedContainer<Definition, Sync>`, where
+`Sync` tracks the keys whose entire transitive dependency subgraph is
+synchronous. `get()` resolves only the requested dependency and its transitive
+dependencies. Resolved values are cached within that container.
 
 ```ts
 const container = createContainer({ apiUrl: "https://api.example.com" });
 const todoService = await container.get("todoService");
 ```
 
-When every factory in the requested subgraph is synchronous, call `getSync()` to
-resolve without creating promises:
+When every factory in the requested subgraph is synchronous, `getSync()` accepts
+that key at compile time and resolves it without creating promises, even when
+unrelated branches of the container use async factories:
 
 ```ts
 const container = createContainer({ apiUrl: "https://api.example.com" });
@@ -184,17 +186,18 @@ created from the same values object.
 
 ## Full resolution
 
-Call `resolveAll()` or `resolveAllSync()` on a built container to eagerly
-initialize the graph and obtain a `ResolvedContainer<Definition>` with
-synchronous `get()` and shared resource disposal:
+Call `resolveAll()` (or `resolveAllSync()` when every key in the container is
+synchronous) on a built container to eagerly initialize the graph and obtain a
+`ResolvedContainer<Definition>` with synchronous `get()` and shared resource
+disposal:
 
 ```ts
 const resolved = createContainer({ apiUrl: "https://api.example.com" }).resolveAllSync();
 const todoService = resolved.get("todoService");
 ```
 
-Call `resolve()` or `resolveSync()` instead of `build()` to initialize and return
-the plain values object directly:
+Call `resolve()` (or `resolveSync()` when every factory is synchronous) instead
+of `build()` to initialize and return the plain values object directly:
 
 ```ts
 const resolved = await defineContainer<Definition>()
@@ -210,9 +213,9 @@ resolved.todoService;
 
 Factories may be synchronous or asynchronous. Resolution fails when a factory is
 missing or when a circular dependency is encountered. Synchronous entrypoints
-(`getSync()`, `resolveAllSync()`, `resolveSync()`, and `disposeSync()`) throw
-synchronously if they encounter an asynchronous factory, pending asynchronous
-work, or an `AsyncDisposable` resource.
+(`getSync()`, `resolveAllSync()`, `resolveSync()`, `disposeSync()`, and `using`)
+are restricted at the type level to synchronous subgraphs and resources without
+`AsyncDisposable`, while retaining runtime checks if static types are bypassed.
 
 ## Resource disposal
 
@@ -225,8 +228,9 @@ await using container = createContainer({ apiUrl: "https://api.example.com" });
 const todoService = await container.get("todoService");
 ```
 
-When every owned resource is synchronous (`Symbol.dispose`), `disposeSync()` and
-`using` run without promises:
+When the entire container is synchronous and no definition value is
+`AsyncDisposable`, `disposeSync()` and `using` are enabled at compile time and
+run without promises:
 
 ```ts
 using container = createContainer({ apiUrl: "https://api.example.com" });
