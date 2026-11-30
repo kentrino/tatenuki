@@ -1312,6 +1312,86 @@ describe("Container", () => {
     expect(() => failingContainer.disposeSync()).toThrow(caught as Error);
     await expect(failingContainer.dispose()).rejects.toBe(caught);
   });
+
+  it("leaves borrowed disposables untouched and deduplicates many owned disposables on the sync path", () => {
+    const disposeBorrowed = vi.fn();
+    const borrowedBuilder = defineContainer<{
+      borrowed: Disposable;
+      derived: string;
+    }>()
+      .graph({ borrowed: [], derived: ["borrowed"] })
+      .factories({
+        derived: () => "ready",
+      });
+
+    expect(
+      borrowedBuilder.resolveSync({ borrowed: { [Symbol.dispose]: disposeBorrowed } }),
+    ).toEqual({
+      borrowed: expect.any(Object),
+      derived: "ready",
+    });
+    {
+      using resolved = borrowedBuilder
+        .build({ borrowed: { [Symbol.dispose]: disposeBorrowed } })
+        .resolveAllSync();
+      expect(resolved.get("derived")).toBe("ready");
+    }
+    expect(disposeBorrowed).not.toHaveBeenCalled();
+
+    type ManyValues = {
+      seed: string;
+      d1: Disposable;
+      d2: Disposable;
+      d3: Disposable;
+      d4: Disposable;
+      d5: Disposable;
+      d6: Disposable;
+      d7: Disposable;
+      d8: Disposable;
+      d9: Disposable;
+      alias9: Disposable;
+    };
+    const manyGraph = {
+      seed: [],
+      d1: ["seed"],
+      d2: ["d1"],
+      d3: ["d2"],
+      d4: ["d3"],
+      d5: ["d4"],
+      d6: ["d5"],
+      d7: ["d6"],
+      d8: ["d7"],
+      d9: ["d8"],
+      alias9: ["d9"],
+    } as const satisfies DependencyGraph<ManyValues>;
+    const disposed: string[] = [];
+    const makeDisposable = (label: string) => (): Disposable => ({
+      [Symbol.dispose]() {
+        disposed.push(label);
+      },
+    });
+
+    const container = defineContainer<ManyValues>()
+      .graph(manyGraph)
+      .factories({
+        d1: makeDisposable("d1"),
+        d2: makeDisposable("d2"),
+        d3: makeDisposable("d3"),
+        d4: makeDisposable("d4"),
+        d5: makeDisposable("d5"),
+        d6: makeDisposable("d6"),
+        d7: makeDisposable("d7"),
+        d8: makeDisposable("d8"),
+        d9: makeDisposable("d9"),
+        alias9: alias("d9"),
+      })
+      .build({ seed: "ok" });
+
+    expect(container.getSync("d5")).toBeDefined();
+    expect(container.getSync("alias9")).toBe(container.getSync("d9"));
+    container.disposeSync();
+    expect(disposed).toEqual(["d9", "d8", "d7", "d6", "d5", "d4", "d3", "d2", "d1"]);
+  });
 });
 
 describe("resolution", () => {
