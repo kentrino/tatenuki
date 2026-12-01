@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.1](https://github.com/kentrino/tatenuki/compare/tatenuki-v0.4.0...tatenuki-v0.4.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **tatenuki:** do not restart or over-hold async work on the sync path ([d07c3e1](https://github.com/kentrino/tatenuki/commit/d07c3e1a57c0319a5e64c5436ec17cedb6f93ebd))
+* **tatenuki:** keep async factory work started on the sync path ([815ce36](https://github.com/kentrino/tatenuki/commit/815ce36ec9ceb9f93989b0cf400dce9fef14c4be))
+* **tatenuki:** keep async factory work started on the sync path ([d665205](https://github.com/kentrino/tatenuki/commit/d665205db120566663edf65986d45aff795a1b64))
+* **tatenuki:** report sync disposal failure after re-entrant dispose ([8763206](https://github.com/kentrino/tatenuki/commit/8763206b1819921d0c67669e5fc4ab793b2332a4))
+
+
+### Refactoring
+
+* **tatenuki:** extract shared helpers in container and resolve ([b494e48](https://github.com/kentrino/tatenuki/commit/b494e481b8c651878c099a91f60e2e69b5b78ec0))
+
 ## [0.4.0](https://github.com/kentrino/tatenuki/compare/tatenuki-v0.3.0...tatenuki-v0.4.0) (2026-11-30)
 
 
