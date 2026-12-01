@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.1](https://github.com/kentrino/tatenuki/compare/hono-v0.3.0...hono-v0.3.1) (2026-12-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * tatenuki bumped to 0.4.1
+  * peerDependencies
+    * tatenuki bumped from ^0.2.0 to ^0.4.1
+
 ## [0.3.0](https://github.com/kentrino/tatenuki/compare/hono-v0.2.0...hono-v0.3.0) (2026-09-09)
 
 
