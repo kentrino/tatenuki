@@ -216,6 +216,9 @@ missing or when a circular dependency is encountered. Synchronous entrypoints
 (`getSync()`, `resolveAllSync()`, `resolveSync()`, `disposeSync()`, and `using`)
 are restricted at the type level to synchronous subgraphs and resources without
 `AsyncDisposable`, while retaining runtime checks if static types are bypassed.
+When such a check catches an async factory on a built container, the call still
+throws, but the factory work that already started is kept: a later `get()`
+reuses it, and `dispose()` waits for it and releases what it created.
 
 ## Resource disposal
 

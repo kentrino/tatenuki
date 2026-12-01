@@ -205,16 +205,37 @@ export async function resolveWithPlan<T extends UnknownObject>(
   }
 }
 
-export function runGetPlanSync<T extends UnknownObject>(
+export type StartedAsyncFactory = {
+  readonly key: PropertyKey;
+  readonly result: Promise<unknown>;
+};
+
+export function createSyncAsyncFactoryError(key: PropertyKey): Error {
+  return new Error(`Async factory for ${String(key)} cannot be resolved synchronously`);
+}
+
+/**
+ * Runs the plan synchronously. When a factory turns out to be async, its work has already
+ * started, so it is returned for the caller to adopt or discard; the caller then throws
+ * `createSyncAsyncFactoryError`. Returning it keeps the regular path free of callbacks.
+ */
+export function startGetPlanSync<T extends UnknownObject>(
   resolved: Partial<T>,
   factories: Partial<Record<keyof T, UnknownFactory<T>>>,
   plan: readonly PropertyKey[],
   onFactoryResult?: (value: unknown) => void,
-): void {
+  pending?: ReadonlyMap<PropertyKey, Promise<unknown>>,
+): StartedAsyncFactory | undefined {
   for (let index = 0; index < plan.length; index += 1) {
     const dependencyKey = plan[index];
     if (Object.hasOwn(resolved, dependencyKey)) {
       continue;
+    }
+
+    // Async work for this key is already running, so starting the factory again would
+    // create a second instance and leave two completions racing for the same slot.
+    if (pending !== undefined && pending.size > 0 && pending.has(dependencyKey)) {
+      throw createSyncAsyncFactoryError(dependencyKey);
     }
 
     const factory = factories[dependencyKey as keyof T];
@@ -224,14 +245,27 @@ export function runGetPlanSync<T extends UnknownObject>(
 
     const factoryResult = factory(resolved as T);
     if (isThenable(factoryResult)) {
-      Promise.resolve(factoryResult).catch(() => undefined);
-      throw new Error(
-        `Async factory for ${String(dependencyKey)} cannot be resolved synchronously`,
-      );
+      return { key: dependencyKey, result: Promise.resolve(factoryResult) };
     }
 
     onFactoryResult?.(factoryResult);
     resolved[dependencyKey as keyof T] = factoryResult as T[keyof T];
+  }
+  return undefined;
+}
+
+export function runGetPlanSync<T extends UnknownObject>(
+  resolved: Partial<T>,
+  factories: Partial<Record<keyof T, UnknownFactory<T>>>,
+  plan: readonly PropertyKey[],
+  onFactoryResult?: (value: unknown) => void,
+): void {
+  const started = startGetPlanSync(resolved, factories, plan, onFactoryResult);
+  if (started) {
+    // Nothing here can finish the work, so the result is unreachable and only its
+    // rejection is silenced.
+    started.result.catch(() => undefined);
+    throw createSyncAsyncFactoryError(started.key);
   }
 }
 
